@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.22
+// IOS26CCStyle 0.4.23
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.22"
+#define XC_VERSION "0.4.23"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -141,7 +141,7 @@ static void LoadPrefs(void) {
     gMotion        = PrefBool(@"motion", YES);
     gPressGrow     = PrefBool(@"pressGrow", YES);
     gPageSpring    = PrefBool(@"pageSpring", YES);
-    gShimmer       = PrefBool(@"shimmer", YES);
+    gShimmer       = PrefBool(@"shimmer", NO);
     gSpringK       = PrefDouble(@"motionStiffness", 380.0, 50.0, 1000.0);
     gSpringD       = PrefDouble(@"motionDamping", 26.0, 2.0, 80.0);
     gPageSpeed     = PrefDouble(@"pageSpeed", 1.8, 0.5, 3.0);
@@ -1749,6 +1749,38 @@ static void DumpViewOnce(UIView *v, CGFloat radius, const char *tag) {
 }
 
 static void MotionToggle(UIView *v, BOOL on);
+// The status line under a tile's title ("Off", "On") sampled at about 3.5:1 on the glass; text up to 17 pt
+// needs 4.5:1. Light labels that the system draws faint are brought up to 0.8 white and put back when the
+// tile turns on (its dark labels are left alone).
+static const void *kLabelSavedKey = &kLabelSavedKey;
+static BOOL OnFillVisible(UIView *v, int depth);
+static void LiftSecondaryLabels(UIView *v, BOOL lift, int depth) {
+    if (depth > 4) return;
+    for (UIView *s in v.subviews) {
+        if ([s isKindOfClass:UILabel.class]) {
+            UILabel *l = (UILabel *)s;
+            NSArray *saved = objc_getAssociatedObject(l, kLabelSavedKey);
+            if (!lift) {
+                if (saved) {
+                    l.textColor = saved[0]; l.alpha = [saved[1] doubleValue];
+                    objc_setAssociatedObject(l, kLabelSavedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+                continue;
+            }
+            if (saved || !l.text.length) continue;
+            CGFloat w = 0, a = 0;
+            UIColor *c = l.textColor;
+            if (c && [c getWhite:&w alpha:&a] && w > 0.7 && a * l.alpha < 0.78 && a * l.alpha > 0.2) {
+                objc_setAssociatedObject(l, kLabelSavedKey, @[c, @(l.alpha)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                l.textColor = [UIColor colorWithWhite:w alpha:0.8];
+                l.alpha = 1.0;
+            }
+        } else {
+            LiftSecondaryLabels(s, lift, depth + 1);
+        }
+    }
+}
+
 static void StyleOnFillsTop(UIView *v, CGFloat radius, BOOL dark) {
     DumpViewOnce(v, radius, "module");
     int n = StyleOnFills(v, radius, dark, 1);
@@ -2117,7 +2149,11 @@ static void ApplyStyle(UIView *v, CCKind kind) {
         ApplyExtraBlur(v, b);
     }
 
-    if (kind == CCKindModule) { StyleOnFillsTop(v, r, darkUI); DumpTileChain(v); }
+    if (kind == CCKindModule) {
+        StyleOnFillsTop(v, r, darkUI);
+        LiftSecondaryLabels(v, !OnFillVisible(v, 0), 0);
+        DumpTileChain(v);
+    }
     else if (kind == CCKindRound) DumpViewOnce(v, r, "round");
 
     // Diagnostics isolation: decor off leaves glass only, glass off leaves decor only, both off is
@@ -2252,17 +2288,46 @@ static double CurrentScale(UIView *v) {
     return [[p valueForKeyPath:@"transform.scale"] doubleValue] ?: 1.0;
 }
 
+// The scale spring that is running on a layer: where it started, where it goes, when, and its constants.
+// A new spring starts from the on-screen value (CurrentScale) and from the velocity this one has right now,
+// so reversing a press half way does not stop dead and start again: that was a visible stall.
+static const void *kScaleSpringKey = &kScaleSpringKey;
+
+static double ScaleSpringVelocity(CALayer *layer) {
+    NSArray *st = objc_getAssociatedObject(layer, kScaleSpringKey);
+    if (st.count < 5) return 0.0;
+    double from = [st[0] doubleValue], to = [st[1] doubleValue], t = CACurrentMediaTime() - [st[2] doubleValue];
+    double c = [st[3] doubleValue], k = [st[4] doubleValue];
+    if (t < 0 || t > 3.0) return 0.0;
+    double w = sqrt(k), z = c / (2.0 * w), A = from - to;
+    if (z < 1.0) {
+        double wd = w * sqrt(1.0 - z * z);
+        return -A * exp(-z * w * t) * (w * w / wd) * sin(wd * t);
+    }
+    return -A * w * w * t * exp(-w * t);   // critically damped; faster than that is close enough
+}
+
+// Starts (or re-targets) the scale spring on a layer. fill: hold the end value while a finger is down.
+static void ScaleTo(UIView *v, NSString *key, double to, double damping, double stiffness, BOOL fill) {
+    double now = CurrentScale(v);
+    double vel = ScaleSpringVelocity(v.layer);
+    // the initial velocity is in value units per second; keep it to what a finger could cause
+    vel = MAX(-4.0, MIN(4.0, vel));
+    CASpringAnimation *a = Spring(@"transform.scale", now, to, damping, stiffness);
+    a.initialVelocity = vel;
+    a.duration = a.settlingDuration;
+    if (fill) { a.fillMode = kCAFillModeForwards; a.removedOnCompletion = NO; }
+    [v.layer addAnimation:a forKey:key];
+    objc_setAssociatedObject(v.layer, kScaleSpringKey, @[@(now), @(to), @(CACurrentMediaTime()), @(damping), @(stiffness)],
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+// Damping ratio = damping / (2 * sqrt(stiffness)): 0.83 under the finger (no overshoot while it is still
+// moving the tile), about 0.6 on release (one soft settle, as in the reference).
 static void MotionPress(UIView *v, double target, BOOL down) {
     if (!MotionAllowed()) return;
-    double now = CurrentScale(v);
-    if (down) {
-        CASpringAnimation *a = Spring(@"transform.scale", now, target, 16, 420);
-        a.fillMode = kCAFillModeForwards; a.removedOnCompletion = NO;
-        [v.layer addAnimation:a forKey:@"xc.press"];
-    } else {
-        // release: bounce past 1 and settle; the model value is 1, so the layer ends there
-        [v.layer addAnimation:Spring(@"transform.scale", now, 1.0, 9, 260) forKey:@"xc.press"];
-    }
+    if (down) ScaleTo(v, @"xc.press", target, 34, 420, YES);
+    else ScaleTo(v, @"xc.press", 1.0, 19, 260, NO);   // the model value is 1, so the layer ends there
 }
 
 // MARK: Whole-tile press -------------------------------------------------------------------
@@ -2402,9 +2467,7 @@ static void PressDown(UIView *root, double target, BOOL slider) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIView *r = weak;
         if (!r || ![objc_getAssociatedObject(r, kPressTokenKey) isEqual:tok]) return;
-        CASpringAnimation *a = Spring(@"transform.scale", CurrentScale(r), 1.0 + (target - 1.0) * 0.65, 22, 180);
-        a.fillMode = kCAFillModeForwards; a.removedOnCompletion = NO;
-        [r.layer addAnimation:a forKey:@"xc.press"];
+        ScaleTo(r, @"xc.press", 1.0 + (target - 1.0) * 0.65, 22, 180, YES);
     });
 }
 
@@ -2569,7 +2632,11 @@ static void MotionToggle(UIView *v, BOOL on) {
         from = CurrentScale(tile);
         if (fabs(from - 1.0) < 0.02) from = on ? 1.07 : 0.96;
     }
-    [tile.layer addAnimation:Spring(@"transform.scale", from, 1.0, 8, 240) forKey:@"xc.pop"];
+    // same key as the press, so the pop replaces a running press instead of fighting it
+    CASpringAnimation *pop = Spring(@"transform.scale", from, 1.0, 18, 240);
+    [tile.layer addAnimation:pop forKey:@"xc.press"];
+    objc_setAssociatedObject(tile.layer, kScaleSpringKey, @[@(from), @1.0, @(CACurrentMediaTime()), @18, @240],
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (on && gShimmer) Shimmer(v);
 }
 
@@ -2724,7 +2791,11 @@ static void MirrorToGlass(CALayer *layer, CAAnimation *anim) {
     cp.removedOnCompletion = YES;           // never let a copied animation pin the glass at an old size
     cp.fillMode = kCAFillModeRemoved;
     // iOS 27: the glass shell trails the panel and settles slightly later
-    if ([cp isKindOfClass:CASpringAnimation.class]) ((CASpringAnimation *)cp).stiffness *= 0.6;
+    if ([cp isKindOfClass:CASpringAnimation.class]) {
+        CASpringAnimation *sp = (CASpringAnimation *)cp;
+        sp.stiffness *= 0.6;
+        sp.duration = sp.settlingDuration;   // a softer spring settles later: keep the old duration and it is cut off
+    }
     if (cp.repeatCount > 0 || cp.autoreverses) return;
     [gl addAnimation:cp forKey:[@"xc.glass." stringByAppendingString:kp]];
 }
