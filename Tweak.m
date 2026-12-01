@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.23
+// IOS26CCStyle 0.4.24
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.23"
+#define XC_VERSION "0.4.24"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -1431,15 +1431,27 @@ static BOOL LGIsSliderClass(Class cls) {
 // Some tiles have no material of their own (Flashlight and the other controls on a shared page), and the
 // slider track is a plain dark view: both stayed black with no tint. They get a glass of their own at the
 // bottom of the view, with the same veil as every other tile.
+// Flashlight: the module holds a stepped slider (for the long-press level) under the tile itself, both with
+// the module's shape. The tile is what you see; the slider under it gets no glass and no rim.
+static BOOL HasTemplateSibling(UIView *v) {
+    CGSize vs = v.bounds.size;
+    for (UIView *s in v.superview.subviews) {
+        if (s == v || ![NSStringFromClass(s.class) containsString:@"ControlTemplateView"]) continue;
+        if (fabs(s.bounds.size.width - vs.width) <= 8.0 && fabs(s.bounds.size.height - vs.height) <= 8.0) return YES;
+    }
+    return NO;
+}
+
+// A slider draws its own rim. A tile with a glass of its own does not: its rim is the module container's.
 static BOOL OwnsItsLook(UIView *v) {
-    return objc_getAssociatedObject(v, kOwnGlassKey) != nil || LGIsSliderClass(v.class);
+    return LGIsSliderClass(v.class) && !HasTemplateSibling(v);
 }
 
 // The module around a slider has the slider's shape; its rim would be a second one.
 static BOOL HoldsSliderOfSameShape(UIView *v, int depth) {
     if (depth > 2) return NO;
     for (UIView *s in v.subviews) {
-        if (LGIsSliderClass(s.class)) {
+        if (LGIsSliderClass(s.class) && !HasTemplateSibling(s)) {
             CGRect r = [v convertRect:s.bounds fromView:s];
             if (fabs(r.size.width - v.bounds.size.width) <= 16.0 && fabs(r.size.height - v.bounds.size.height) <= 16.0) return YES;
         }
@@ -1522,11 +1534,37 @@ static void SyncOwnGlass(UIView *v, CGFloat radius, BOOL dark, BOOL want, BOOL s
     [g attachFilter];
 }
 
+// The track of a slider is a full-size material three levels down (slider > content > content > material),
+// inside views whose names contain "Slider", which the walk over tiles skips. The fill has a material too,
+// later in the tree; the first one that matches the slider's bounds is the track. Returns its parent.
+static UIView *SliderTrackParent(UIView *root, UIView *slider, int depth) {
+    for (UIView *s in root.subviews) {
+        if ([s isKindOfClass:XCGlassView.class]) continue;
+        if (IsExactMaterial(s)) {
+            if (fabs(s.bounds.size.width - slider.bounds.size.width) <= 4.0 &&
+                fabs(s.bounds.size.height - slider.bounds.size.height) <= 4.0) return root;
+            continue;
+        }
+        if (depth < 4) {
+            UIView *r = SliderTrackParent(s, slider, depth + 1);
+            if (r) return r;
+        }
+    }
+    return nil;
+}
+
 static void SyncGlass(UIView *v, CCKind kind, CGFloat radius, BOOL dark, BOOL enabled) {
     BOOL want = enabled && gRefract && GlassRendererReady();
-    if (kind == CCKindModule || kind == CCKindSlider) {
-        if (kind == CCKindSlider) SyncGlassIn(v, want, radius, dark, 0);   // a track material of its own, if the system has one
-        SyncOwnGlass(v, radius, dark, want, kind == CCKindSlider);
+    if (kind == CCKindSlider) {
+        BOOL under = HasTemplateSibling(v);
+        UIView *tp = under ? nil : SliderTrackParent(v, v, 0);
+        // the track material gets a glass above it, below the fill; with no track material a glass of its own
+        if (tp) SyncGlassIn(tp, want, radius, dark, 2);
+        SyncOwnGlass(v, radius, dark, want && !under && !tp, YES);
+        return;
+    }
+    if (kind == CCKindModule) {
+        SyncOwnGlass(v, radius, dark, want, NO);
         return;
     }
     if (kind != CCKindModuleFill && kind != CCKindContainer) return;
@@ -1589,6 +1627,10 @@ static void RestoreStock(UIView *v) {
     SyncGlassIn(v, NO, 0.0, IsDarkUI(v), 0);
     SyncPanelGlass(v, 0.0, NO, NO);
     SyncOwnGlass(v, 0.0, NO, NO, YES);
+    if (LGIsSliderClass(v.class)) {
+        UIView *tp = SliderTrackParent(v, v, 0);
+        if (tp) SyncGlassIn(tp, NO, 0.0, NO, 2);
+    }
     SetMaterialAlpha(v, 0, 1.0);
 }
 
@@ -1952,7 +1994,11 @@ static BOOL HoldsSliderOrVolume(UIView *v, int depth) {
     }
     return NO;
 }
-static BOOL ContainerHoldsVolume(UIView *v) { return HoldsSliderOrVolume(v, 0); }
+// Only a panel-sized container (the expanded volume panel, the page itself). A 142x64 Flashlight module or a
+// 64x142 brightness module holds a slider too, and is a tile like any other.
+static BOOL ContainerHoldsVolume(UIView *v) {
+    return v.bounds.size.width > 200.0 && v.bounds.size.height > 200.0 && HoldsSliderOrVolume(v, 0);
+}
 
 // The page wrapper holds the page's icon list views, so it must stay bare or a rim is drawn around
 // the whole page. That is a structural test: on the first open the modules of the first page are
