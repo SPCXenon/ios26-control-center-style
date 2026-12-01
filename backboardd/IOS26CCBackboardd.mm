@@ -1450,6 +1450,14 @@ static void lgReloadHostPrefs(void) {
         LG_OVR(tintB,           @"TintB");
         LG_OVR(tintStrength,    @"TintStrength");
         #undef LG_OVR
+        // One "Chromatic dispersion" slider (0…1) for Control Center, the same key the rim decoration reads.
+        if (strcmp(kHostDefaults[i].prefPrefix, "ControlCenter") == 0) {
+            NSNumber *cd = prefs[@"chromaDispersion"];
+            if ([cd isKindOfClass:[NSNumber class]]) {
+                g_hostParams[i].dispersionStrength = fmaxf(0.0f, fminf(1.0f, cd.floatValue)) * 6.0f;
+                overrides++;
+            }
+        }
         NSNumber *dispersionEnabled = prefs[[p stringByAppendingString:@".DispersionEnabled"]];
         if ([dispersionEnabled isKindOfClass:[NSNumber class]]) {
             if (!dispersionEnabled.boolValue) g_hostParams[i].dispersionStrength = 0.0f;

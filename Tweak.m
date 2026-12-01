@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.24
+// IOS26CCStyle 0.4.25
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.24"
+#define XC_VERSION "0.4.25"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -164,7 +164,9 @@ static void LoadPrefs(void) {
     gEdgeDark      = (CGFloat)PrefDouble(@"edgeDark", 0.30, 0.0, 1.0);
     gBgBlur        = (CGFloat)PrefDouble(@"bgBlur", 1.0, 0.0, 1.0);
     gBgDim         = (CGFloat)PrefDouble(@"bgDim", 0.65, 0.0, 0.9);
-    gDisp          = (CGFloat)PrefDouble(@"dispersion", 0.5, 0.0, 1.0);
+    // one chromatic dispersion control: the colour fringe on the rim here, the fringing at the refracting
+    // edge in the glass renderer (backboardd reads the same key). The old rim-only key still seeds it.
+    gDisp          = (CGFloat)PrefDouble(@"chromaDispersion", PrefDouble(@"dispersion", 0.5, 0.0, 1.0) * 0.7, 0.0, 1.0);
     gDebugDump     = PrefBool(@"debugDump", YES);   // on by default: a report is what a bug report needs
     gIsoDecor      = PrefBool(@"isoDecor", YES);
     gIsoGlass      = PrefBool(@"isoGlass", YES);
@@ -608,7 +610,7 @@ static UIColor *RimUI(CGFloat alpha) {
 static UIColor *RimUID(CGFloat alpha, int warm) {
     CGFloat r = 1, g = 1, b = 1, a = 1;
     [gRimColor getRed:&r green:&g blue:&b alpha:&a];
-    CGFloat k = 0.30 * gDisp;
+    CGFloat k = 0.55 * gDisp;
     CGFloat tr = warm > 0 ? 1.0 : 0.70;
     CGFloat tg = warm > 0 ? 0.82 : 0.90;
     CGFloat tb = warm > 0 ? 0.68 : 1.00;
@@ -653,6 +655,34 @@ static void StrokeGradient(CGContextRef c, CGSize size, CGFloat radius, CGFloat 
     CGContextRestoreGState(c);
 }
 
+// A stroked ring whose strength follows one axis: c0 at the start, c1 and c2 in between, c3 at the end,
+// reached after `f` of the way. Vertical: strong along the top and bottom edges, weak down the sides (the
+// reference's specular). Horizontal: the other way round (its dark outline sits on the sides).
+static void StrokeEnds(CGContextRef c, CGSize size, CGFloat radius, CGFloat inset, CGFloat width,
+                       UIColor *c0, UIColor *c1, UIColor *c2, UIColor *c3, BOOL horizontal) {
+    CGRect r = CGRectInset(CGRectMake(0, 0, size.width, size.height), inset + width / 2.0, inset + width / 2.0);
+    if (r.size.width <= 0 || r.size.height <= 0) return;
+    UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:r
+                                                 cornerRadius:MAX(0.0, radius - inset - width / 2.0)];
+    CGContextSaveGState(c);
+    CGContextAddPath(c, p.CGPath);
+    CGContextSetLineWidth(c, width);
+    CGContextReplacePathWithStrokedPath(c);
+    CGContextClip(c);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    NSArray *cols = @[(__bridge id)c0.CGColor, (__bridge id)c1.CGColor,
+                      (__bridge id)c2.CGColor, (__bridge id)c3.CGColor];
+    CGFloat span = horizontal ? size.width : size.height;
+    CGFloat f = MAX(0.05, MIN(0.45, radius / span));
+    const CGFloat loc[4] = { 0.0, f, 1.0 - f, 1.0 };
+    CGGradientRef g = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)cols, loc);
+    CGPoint e = horizontal ? CGPointMake(size.width, 0) : CGPointMake(0, size.height);
+    CGContextDrawLinearGradient(c, g, CGPointZero, e, kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
+    CGGradientRelease(g);
+    CGColorSpaceRelease(cs);
+    CGContextRestoreGState(c);
+}
+
 static NSCache<NSString *, UIImage *> *gEdgeCache;
 static NSUInteger gEdgeCacheGen;
 
@@ -670,8 +700,8 @@ static UIImage *EdgeImage(CGFloat cap, CGFloat radius, BOOL dark, CGFloat scale)
     CGFloat rimE = MIN(1.0, gRim * gRimMul) * (contrast ? 1.35 : 1.0);
     CGFloat pk   = MIN(1.0, 0.6 + 0.4 * rs);
     BOOL wantOutline = gEdgeDark > 0.001;
-    CGFloat rimInset = wantOutline ? 0.7 : 0.0;
-    CGFloat bw = MIN(7.0, MAX(3.0, radius * 0.2));
+    CGFloat olW = 0.5;                                   // the dark outline: the outermost half point
+    CGFloat rimInset = wantOutline ? olW : 0.0;
 
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat];
     fmt.scale = scale;
@@ -679,38 +709,43 @@ static UIImage *EdgeImage(CGFloat cap, CGFloat radius, BOOL dark, CGFloat scale)
     UIGraphicsImageRenderer *rend = [[UIGraphicsImageRenderer alloc] initWithSize:size format:fmt];
     img = [rend imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
         CGContextRef c = ctx.CGContext;
-        UIColor *clear = [UIColor colorWithWhite:1.0 alpha:0.0];
 
-        if (gInner > 0.02) {   // soft inner glow: stacked wide strokes, uniform all round
-            for (int i = 1; i <= 3; i++) {
-                UIColor *g = RimUI(0.05 * gInner * (4 - i));
-                StrokeGradient(c, size, radius, rimInset, 2.5 * i, g, g, g, g, NO);
+        // Measured on the reference (iOS 26 on a black and on a grey page, tile interior flat):
+        //  - a hairline of about 0.7 pt along the top and the bottom edge, near white, about 0.45 of white
+        //    on a dark tile and clipped on a bright one; a quarter of that down the sides,
+        //  - behind it an inner glow that dies away in about 5 pt, again on the top and the bottom only,
+        //  - on the sides, one dark pixel just outside the highlight (half the page brightness).
+        if (gInner > 0.02) {
+            const CGFloat gw[4] = { 1.2, 2.4, 3.6, 5.0 };
+            const CGFloat ga[4] = { 0.040, 0.024, 0.020, 0.026 };
+            for (int i = 0; i < 4; i++) {
+                CGFloat a = ga[i] * gInner / 0.15 * (contrast ? 1.35 : 1.0);
+                StrokeEnds(c, size, radius, rimInset, gw[i], RimUI(a), RimUI(a * 0.12), RimUI(a * 0.12), RimUI(a), NO);
             }
         }
         if (gRim > 0.001) {
-            // Thin specular line, strong at two opposite corners and nearly clear between ...
-            StrokeGradient(c, size, radius, rimInset, gRimWidth,
-                           RimUID(0.9 * pk * rimE, -1), RimUI(0.11 * rimE), RimUI(0.11 * rimE), RimUID(0.75 * pk * rimE, 1), NO);
-            // ... backed by wider soft strokes so the highlight fades inward like a bevel.
-            StrokeGradient(c, size, radius, rimInset, MAX(1.6, bw * 0.3),
-                           RimUID(0.20 * rs * rimE, -1), clear, clear, RimUID(0.16 * rs * rimE, 1), NO);
-            // iOS 27: broad, soft dispersion bevel. Warm at the top-left / top-right, cool blue-teal at the
-            // bottom-right / bottom-left, fading inward, so the whole edge glows instead of a hairline.
-            CGFloat dk = 0.4 + 0.6 * MIN(1.0, gDisp);
-            CGFloat da = MIN(0.4, 0.20 * rimE * rs * dk);
-            CGFloat dw = MIN(4.0, MAX(2.5, radius * 0.12));
-            // iOS 27.2 reference: lavender at the top-left, cyan-blue at the bottom-right, teal at the top-right, blue at the bottom-left
-            UIColor *warm = [UIColor colorWithRed:0.82 green:0.70 blue:1.0 alpha:da];
-            UIColor *cool = [UIColor colorWithRed:0.50 green:0.80 blue:1.0 alpha:da];
-            UIColor *warmS = [UIColor colorWithRed:0.58 green:0.92 blue:0.84 alpha:da * 0.6];
-            UIColor *coolS = [UIColor colorWithRed:0.56 green:0.72 blue:1.0 alpha:da * 0.6];
-            StrokeGradient(c, size, radius, rimInset, dw, warm, clear, clear, cool, NO);
-            StrokeGradient(c, size, radius, rimInset, dw, warmS, clear, clear, coolS, YES);
-            // the reference has no second hairline inside the first, only a faint refracted trace of it
+            StrokeEnds(c, size, radius, rimInset, gRimWidth,
+                       RimUID(0.95 * pk * rimE, -1), RimUI(0.24 * pk * rimE), RimUI(0.24 * pk * rimE), RimUID(0.95 * pk * rimE, 1), NO);
+            // chromatic dispersion: a cool and a warm fringe on the inside of the highlight, as wide as the
+            // slider says; none at 0
+            if (gDisp > 0.01) {
+                CGFloat da = MIN(0.55, 0.55 * gDisp * (0.5 + rimE));
+                CGFloat dw = MIN(5.0, MAX(2.0, radius * 0.10)) * (0.6 + 0.8 * gDisp);
+                UIColor *warm = [UIColor colorWithRed:1.00 green:0.62 blue:0.52 alpha:da];
+                UIColor *cool = [UIColor colorWithRed:0.45 green:0.72 blue:1.00 alpha:da];
+                UIColor *w0 = [warm colorWithAlphaComponent:0], *c0 = [cool colorWithAlphaComponent:0];
+                StrokeEnds(c, size, radius, rimInset + gRimWidth * 0.8, dw, cool, c0, c0, warm, NO);
+                StrokeEnds(c, size, radius, rimInset + gRimWidth * 0.8, dw * 0.7,
+                           [UIColor colorWithRed:0.75 green:0.60 blue:1.00 alpha:da * 0.7], w0, w0,
+                           [UIColor colorWithRed:0.45 green:0.90 blue:0.75 alpha:da * 0.7], YES);
+            }
         }
         if (wantOutline) {
-            UIColor *o = [UIColor colorWithWhite:0.0 alpha:MIN(0.8, (dark ? 0.38 : 0.20) * gEdgeDark * (contrast ? 1.5 : 1.0))];
-            StrokeGradient(c, size, radius, 0.0, 0.7, o, o, o, o, NO);
+            CGFloat so = MIN(0.7, 1.5 * gEdgeDark * (contrast ? 1.4 : 1.0));   // sides
+            CGFloat tb = so * 0.2;                                              // top and bottom
+            StrokeEnds(c, size, radius, 0.0, olW,
+                       [UIColor colorWithWhite:0.0 alpha:so], [UIColor colorWithWhite:0.0 alpha:tb],
+                       [UIColor colorWithWhite:0.0 alpha:tb], [UIColor colorWithWhite:0.0 alpha:so], YES);
         }
     }];
     [gEdgeCache setObject:img forKey:key];
