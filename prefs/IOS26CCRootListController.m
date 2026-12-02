@@ -75,6 +75,7 @@ static NSArray<NSArray<NSString *> *> *LGLogEntries(void) {
         @[@"expanded module tree", @"ios26ccstyle-expanded-dump.txt"],
         @[@"Wi-Fi / Bluetooth list", @"ios26ccstyle-menu-dump.txt"],
         @[@"list styling", @"ios26ccstyle-menu-style.txt"],
+        @[@"Control Center audit", @"ios26ccstyle-audit.txt"],
         @[@"stock animations", @"ios26ccstyle-anim-log.txt"],
         @[@"style report", @"ios26ccstyle-style.txt"],
         @[@"frame times", @"ios26ccstyle-perf.txt"],

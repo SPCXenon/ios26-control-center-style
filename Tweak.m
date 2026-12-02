@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.33
+// IOS26CCStyle 0.4.34
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.33"
+#define XC_VERSION "0.4.34"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -3503,6 +3503,72 @@ static void PageSpringBegin(UIScrollView *sv, XCPageState *st, BOOL vertical, CG
 // its speed: full at 1500 pt/s). The stretch is released as the flick slows to a stop, at about 250 pt/s
 // (ReleasePageStretch: a straight line home in 140 ms). Only a scroll that a finger started gets any of this;
 // the side buttons' scroll stays stock.
+// ---- Control Center audit ---------------------------------------------------------------------------
+// When the page is up, a second later, one report of what the scroll view and its tiles look like (frame,
+// alpha, layer opacity, hidden, speed, offset, glass), and a tile or an ancestor that is invisible while
+// nothing animates it is put back. If the page ever comes up empty, this file says why.
+static NSString *CCViewLine(UIView *v) {
+    CALayer *l = v.layer;
+    return [NSString stringWithFormat:@"%@ f=%@ a=%.2f op=%.2f hid=%d spd=%.1f tf=%@ anim=%lu",
+            NSStringFromClass(v.class), NSStringFromCGRect(v.frame), v.alpha, l.opacity, v.hidden, l.speed,
+            CATransform3DIsIdentity(l.transform) ? @"id" : @"xf", (unsigned long)l.animationKeys.count];
+}
+
+static void CCAuditRun(UIScrollView *sv) {
+    static NSMutableString *acc;
+    static int runs;
+    UIWindow *w = sv.window;
+    if (!w || runs >= 10) return;
+    runs++;
+    if (!acc) acc = [NSMutableString string];
+    [acc appendFormat:@"--- audit %d %.1f v%s\n", runs, CACurrentMediaTime(), XC_VERSION];
+    [acc appendFormat:@"window %@ lvl=%.0f a=%.2f hid=%d\n", NSStringFromClass(w.class), w.windowLevel, w.alpha, w.hidden];
+    [acc appendFormat:@"scroll off=%@ bounds=%@ content=%@ tracking=%d\n", NSStringFromCGPoint(sv.contentOffset),
+        NSStringFromCGRect(sv.bounds), NSStringFromCGSize(sv.contentSize), sv.tracking];
+    int healed = 0;
+    for (UIView *a = sv; a && a != w; a = a.superview) {
+        [acc appendFormat:@"  ^ %@\n", CCViewLine(a)];
+        BOOL still = a.layer.animationKeys.count == 0;
+        if (still && a.alpha < 0.02) { a.alpha = 1.0; healed++; }
+        if (still && a.layer.opacity < 0.02) { a.layer.opacity = 1.0; healed++; }
+        if (a.hidden) { a.hidden = NO; healed++; }
+        if (a.layer.speed < 0.01) { a.layer.speed = 1.0; healed++; }
+    }
+    NSMutableArray *pages = [NSMutableArray array];
+    CollectPages(sv, 0, pages);
+    [acc appendFormat:@"pages=%lu\n", (unsigned long)pages.count];
+    NSUInteger n = 0, onScreen = 0;
+    for (UIView *p in pages) {
+        CGRect r = [p convertRect:p.bounds toView:nil];
+        BOOL vis = CGRectIntersectsRect(r, w.bounds);
+        if (vis) onScreen++;
+        if (n++ < 16) [acc appendFormat:@"  tile %@ subs=%lu screen=%d\n", CCViewLine(p), (unsigned long)p.subviews.count, vis];
+        if (vis && p.layer.animationKeys.count == 0) {
+            if (p.alpha < 0.02) { p.alpha = 1.0; healed++; }
+            if (p.layer.opacity < 0.02) { p.layer.opacity = 1.0; healed++; }
+            if (p.hidden) { p.hidden = NO; healed++; }
+        }
+    }
+    NSUInteger glass = 0, glassHidden = 0;
+    for (UIView *g in gGlassViews.allObjects) if (g.window) { glass++; if (g.hidden) glassHidden++; }
+    [acc appendFormat:@"tiles on screen=%lu glass=%lu hidden glass=%lu healed=%d\n", (unsigned long)onScreen,
+        (unsigned long)glass, (unsigned long)glassHidden, healed];
+    LGWriteDiagnostic(@"ios26ccstyle-audit.txt", acc);
+}
+
+static void CCAuditSoon(UIScrollView *sv) {
+    static CFTimeInterval last;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (now - last < 3.0) return;
+    last = now;
+    __weak UIScrollView *wsv = sv;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIScrollView *s = wsv;
+        if (s && s.window && !s.window.hidden) CCAuditRun(s);
+    });
+}
+
+
 static void ApplyPageScrollTo(UIScrollView *self, BOOL settle) {
     if (!gEnabled) return;
     // Closed control center / switched page: no scroll frames to decorate, and the display link work
@@ -3514,6 +3580,7 @@ static void ApplyPageScrollTo(UIScrollView *self, BOOL settle) {
         objc_setAssociatedObject(self, kPageScrollKey, flag, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (!flag.boolValue) return;
+    CCAuditSoon(self);
 
     CGSize c = self.contentSize, b = self.bounds.size;
     BOOL vertical = c.height > b.height * 1.2;
