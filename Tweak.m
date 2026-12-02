@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.27
+// IOS26CCStyle 0.4.28
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.27"
+#define XC_VERSION "0.4.28"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -1882,31 +1882,49 @@ static BOOL LooksLikeMenu(UIView *v) {
            [n containsString:@"Popover"] || [n containsString:@"CCUIMenu"] || [n containsString:@"ConnectivityMenu"];
 }
 
+static NSString *MenuColor(UIColor *c) {
+    if (!c) return @"-";
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if ([c getRed:&r green:&g blue:&b alpha:&a]) return [NSString stringWithFormat:@"%.2f,%.2f,%.2f,%.2f", r, g, b, a];
+    return @"?";
+}
+
+// One line per view, and only what differs from a plain view: a log nobody can scroll is no log.
 static void MenuProps(NSMutableString *out, UIView *v, int depth, int *budget) {
-    if (depth > 14 || (*budget)-- <= 0) return;
+    if (depth > 12 || (*budget)-- <= 0) return;
     CALayer *l = v.layer;
     NSMutableString *x = [NSMutableString string];
-    if ([v isKindOfClass:UILabel.class]) {
-        UILabel *lab = (UILabel *)v;
-        [x appendFormat:@" text=\"%@\" font=%@ color=%@ lines=%ld", lab.text, lab.font, lab.textColor, (long)lab.numberOfLines];
-    } else if ([v isKindOfClass:UIImageView.class]) {
-        UIImageView *iv = (UIImageView *)v;
-        [x appendFormat:@" img=%@ tint=%@ mode=%ld", iv.image, iv.tintColor, (long)iv.contentMode];
-    } else if ([v isKindOfClass:UIScrollView.class]) {
-        UIScrollView *sv = (UIScrollView *)v;
-        [x appendFormat:@" content=%@ inset=%@", NSStringFromCGSize(sv.contentSize), NSStringFromUIEdgeInsets(sv.contentInset)];
+    [x appendFormat:@"%@ %@", NSStringFromClass(v.class), NSStringFromCGRect(v.frame)];
+    if (v.alpha < 0.999) [x appendFormat:@" a=%.2f", v.alpha];
+    if (v.hidden) [x appendString:@" HIDDEN"];
+    if (l.masksToBounds) [x appendString:@" clip"];
+    if (l.cornerRadius > 0.01) [x appendFormat:@" r=%.1f%@", l.cornerRadius, [l.cornerCurve isEqual:kCACornerCurveContinuous] ? @"c" : @""];
+    if (v.backgroundColor) [x appendFormat:@" bg=%@", MenuColor(v.backgroundColor)];
+    if (l.borderWidth > 0.01) [x appendFormat:@" border=%.1f/%@", l.borderWidth, MenuColor([UIColor colorWithCGColor:l.borderColor])];
+    if (l.shadowOpacity > 0.01) [x appendFormat:@" shadow=%.2f/%.0f/%@/%@", l.shadowOpacity, l.shadowRadius,
+                                 NSStringFromCGSize(l.shadowOffset), MenuColor([UIColor colorWithCGColor:l.shadowColor])];
+    if (l.filters.count) {
+        NSMutableArray *names = [NSMutableArray array];
+        for (id f in l.filters) [names addObject:[[NSString stringWithFormat:@"%@", f] stringByReplacingOccurrencesOfString:@"\n" withString:@""]];
+        [x appendFormat:@" filters=%@", [names componentsJoinedByString:@","]];
     }
-    NSString *fl = l.filters.count ? [[NSString stringWithFormat:@"%@", l.filters] stringByReplacingOccurrencesOfString:@"\n" withString:@" "] : @"-";
-    NSString *sub = @"";
+    if (l.compositingFilter) [x appendFormat:@" comp=%@", l.compositingFilter];
     for (CALayer *sl in l.sublayers) {
         NSString *cn = NSStringFromClass(sl.class);
-        if (![cn isEqualToString:@"_UIViewLayer"] && ![cn isEqualToString:@"CALayer"]) sub = [sub stringByAppendingFormat:@"%@ ", cn];
+        if (![cn hasPrefix:@"_UI"] && ![cn isEqualToString:@"CALayer"]) [x appendFormat:@" +%@", cn];
     }
-    [out appendFormat:@"%*s%@ f=%@ a=%.2f hid=%d clip=%d r=%.1f curve=%@ bg=%@ border=%.1f/%@ shadow=%.2f/%.1f/%@/%@ filters=%@ comp=%@ layers=[%@]%@\n",
-     depth * 2, "", NSStringFromClass(v.class), NSStringFromCGRect(v.frame), v.alpha, v.hidden, l.masksToBounds, l.cornerRadius,
-     l.cornerCurve, v.backgroundColor, l.borderWidth, l.borderColor ? [UIColor colorWithCGColor:l.borderColor] : @"-",
-     l.shadowOpacity, l.shadowRadius, NSStringFromCGSize(l.shadowOffset), l.shadowColor ? [UIColor colorWithCGColor:l.shadowColor] : @"-",
-     fl, l.compositingFilter ?: @"-", sub, x];
+    if ([v isKindOfClass:UILabel.class]) {
+        UILabel *lab = (UILabel *)v;
+        UIFontDescriptor *d = lab.font.fontDescriptor;
+        [x appendFormat:@" \"%@\" %.1fpt %@ %@", lab.text.length > 40 ? [lab.text substringToIndex:40] : lab.text, lab.font.pointSize,
+         d.fontAttributes[UIFontDescriptorFaceAttribute] ?: @"", MenuColor(lab.textColor)];
+    } else if ([v isKindOfClass:UIImageView.class]) {
+        UIImageView *iv = (UIImageView *)v;
+        [x appendFormat:@" img=%@ tint=%@", NSStringFromCGSize(iv.image.size), MenuColor(iv.tintColor)];
+    } else if ([v isKindOfClass:UIScrollView.class]) {
+        [x appendFormat:@" content=%@", NSStringFromCGSize(((UIScrollView *)v).contentSize)];
+    }
+    [out appendFormat:@"%*s%@\n", depth * 2, "", x];
     for (UIView *s in v.subviews) MenuProps(out, s, depth + 1, budget);
 }
 
@@ -1914,26 +1932,31 @@ static void MenuWatchTick(void) {
     UIView *root = gMenuWatchRoot;
     if (!gDebugDump || !root.window) return;           // only while the page is up
     NSMutableString *out = [NSMutableString string];
-    int budget = 600;
+    int budget = 260;
     NSMutableArray<UIWindow *> *wins = [NSMutableArray array];
     for (UIScene *sc in UIApplication.sharedApplication.connectedScenes)
         if ([sc isKindOfClass:UIWindowScene.class]) [wins addObjectsFromArray:((UIWindowScene *)sc).windows];
+    NSMutableSet<NSValue *> *dumped = [NSMutableSet set];
     for (UIWindow *w in wins) {
         if (w.hidden) continue;
-        NSMutableArray *hits = [NSMutableArray array];
         NSMutableArray *queue = [NSMutableArray arrayWithObject:w];
         int seen = 0;
-        while (queue.count && seen++ < 400) {
+        while (queue.count && seen++ < 400 && budget > 0) {
             UIView *q = queue.firstObject; [queue removeObjectAtIndex:0];
-            if (q != w && LooksLikeMenu(q)) { [hits addObject:q]; continue; }
+            if (q != w && LooksLikeMenu(q)) {
+                UIView *top = q;
+                for (int i = 0; i < 2 && top.superview && top.superview != w; i++) top = top.superview;   // keep the wrapper
+                NSValue *key = [NSValue valueWithNonretainedObject:top];
+                BOOL covered = NO;                               // already inside a tree written above
+                for (UIView *u = top; u && !covered; u = u.superview) covered = [dumped containsObject:[NSValue valueWithNonretainedObject:u]];
+                if (!covered) {
+                    [dumped addObject:key];
+                    [out appendFormat:@"== %@ level=%.0f via %@\n", NSStringFromClass(w.class), w.windowLevel, NSStringFromClass(q.class)];
+                    MenuProps(out, top, 0, &budget);
+                }
+                continue;
+            }
             [queue addObjectsFromArray:q.subviews];
-        }
-        for (UIView *h in hits) {
-            [out appendFormat:@"== window %@ level=%.0f frame=%@ scale=%.1f\n", NSStringFromClass(w.class), w.windowLevel,
-             NSStringFromCGRect(w.frame), w.screen.scale];
-            UIView *top = h;
-            for (int i = 0; i < 3 && top.superview && top.superview != w; i++) top = top.superview;   // keep the wrapper and shadow
-            MenuProps(out, top, 0, &budget);
         }
     }
     if (!out.length || [out isEqualToString:gMenuWatchLast]) return;
