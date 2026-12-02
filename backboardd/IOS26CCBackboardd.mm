@@ -577,10 +577,10 @@ struct Uniforms {
 
 // Disc blur of the refracted backdrop (the glass filter itself carries no radius: a radius pads the
 // captured source and shifts the rim).
-float4 glassSample(texture2d<float> src, sampler s, float2 uv, constant Uniforms &u, int taps, float rot)
+float4 glassSampleB(texture2d<float> src, sampler s, float2 uv, constant Uniforms &u, int taps, float rot, float blurScale)
 {
     float4 c = src.sample(s, uv);
-    float r = u.blurPx;
+    float r = u.blurPx * blurScale;
     if (r < 0.5 || c.a < 0.01) return c;
     // golden-angle disc, precomputed; turned per pixel so the few taps turn into fine noise, not bands
     constexpr float2 kDisc[12] = {
@@ -612,6 +612,11 @@ float4 glassSample(texture2d<float> src, sampler s, float2 uv, constant Uniforms
     // white together) take the 0.905 off that, so the backdrop comes in at 1.16 x + 0.06.
     o.rgb = saturate(o.rgb * 1.16 + 0.06);
     return o;
+}
+
+float4 glassSample(texture2d<float> src, sampler s, float2 uv, constant Uniforms &u, int taps, float rot)
+{
+    return glassSampleB(src, s, uv, u, taps, rot, 1.0);
 }
 
 float quartzGlassEdgeProfile(float distanceFromEdge,
@@ -967,9 +972,14 @@ float4 liquidGlassPixel(texture2d<float, access::sample> src,
     float zoomMix = bezel > 0.001
         ? clamp((1.0 - distFromSide / bezel) / zoomRampSpan, 0.0, 1.0) : 0.0;
     zoomMix = zoomMix * zoomMix * (3.0 - 2.0 * zoomMix);
+    // Real glass bends the page hardest right at its border, and what it bends there is sharp: the blur
+    // that frosts the middle fades out toward the rim so the bent content stays readable as a bend
+    // instead of melting into the frost.
+    float edgeSharp = (u.blurPx > 0.5 && bezel > 0.001)
+        ? mix(0.10, 1.0, smoothstep(0.0, bezel * 0.85, distFromSide)) : 1.0;
     float2 greenUV = backdropSampleUV(capturePx, px, dispPx,
                                       isCoverSheet, u, zoomMix);
-    float4 greenSample = glassSample(src, s, greenUV, u, 12, 0.0);
+    float4 greenSample = glassSampleB(src, s, greenUV, u, 12, 0.0, edgeSharp);
 
     float4 fallback = float4(0.0);
     bool loadedFallback = false;
@@ -991,7 +1001,7 @@ float4 liquidGlassPixel(texture2d<float, access::sample> src,
             float2 uv = backdropSampleUV(capturePx, px,
                                           dispPx + aberrationPx * weight,
                                           isCoverSheet, u, zoomMix);
-            float4 sample = glassSample(src, s, uv, u, 4, 1.7 * float(i));
+            float4 sample = glassSampleB(src, s, uv, u, 4, 1.7 * float(i), edgeSharp);
             if (sample.a < 0.01) {
                 if (!loadedFallback) {
                     fallback = src.sample(s, captureUV);
@@ -1009,7 +1019,7 @@ float4 liquidGlassPixel(texture2d<float, access::sample> src,
             float2 uv = backdropSampleUV(capturePx, px,
                                           dispPx - aberrationPx * weight,
                                           isCoverSheet, u, zoomMix);
-            float4 sample = glassSample(src, s, uv, u, 4, 0.9 + 1.7 * float(i));
+            float4 sample = glassSampleB(src, s, uv, u, 4, 0.9 + 1.7 * float(i), edgeSharp);
             if (sample.a < 0.01) {
                 if (!loadedFallback) {
                     fallback = src.sample(s, captureUV);
@@ -1026,6 +1036,12 @@ float4 liquidGlassPixel(texture2d<float, access::sample> src,
         bg.a = accumulatedAlpha / 7.0;
     }
 
+    {
+        // the bent band carries the page's colour harder than the flat middle does
+        float band = 1.0 - smoothstep(0.0, bezel * 0.6, distFromSide);
+        float bl = dot(bg.rgb, float3(0.2126, 0.7152, 0.0722));
+        bg.rgb = saturate(mix(float3(bl), bg.rgb, 1.0 + 0.7 * band));
+    }
     float3 outRGB = mix(bg.rgb, u.tintColor.rgb, u.tintColor.a);
     float highlight = quartzGlassHighlight(distFromSide, bezel, dir,
                                            u.fresnelGlareStrength,
