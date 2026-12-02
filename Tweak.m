@@ -631,30 +631,6 @@ static BOOL IsDarkUI(UIView *v) {
 // gradient layers with masks (offscreen passes every frame) per view, and resizing a
 // module during the expand animation costs nothing: only the layer frame changes.
 
-static void StrokeGradient(CGContextRef c, CGSize size, CGFloat radius, CGFloat inset, CGFloat width,
-                           UIColor *c0, UIColor *c1, UIColor *c2, UIColor *c3, BOOL flip) {
-    CGRect r = CGRectInset(CGRectMake(0, 0, size.width, size.height), inset + width / 2.0, inset + width / 2.0);
-    if (r.size.width <= 0 || r.size.height <= 0) return;
-    UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:r
-                                                 cornerRadius:MAX(0.0, radius - inset - width / 2.0)];
-    CGContextSaveGState(c);
-    CGContextAddPath(c, p.CGPath);
-    CGContextSetLineWidth(c, width);
-    CGContextReplacePathWithStrokedPath(c);
-    CGContextClip(c);
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    NSArray *cols = @[(__bridge id)c0.CGColor, (__bridge id)c1.CGColor,
-                      (__bridge id)c2.CGColor, (__bridge id)c3.CGColor];
-    const CGFloat loc[4] = { 0.0, 0.30, 0.70, 1.0 };
-    CGGradientRef g = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)cols, loc);
-    CGPoint s = flip ? CGPointMake(size.width, 0) : CGPointZero;
-    CGPoint e = flip ? CGPointMake(0, size.height) : CGPointMake(size.width, size.height);
-    CGContextDrawLinearGradient(c, g, s, e, kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
-    CGGradientRelease(g);
-    CGColorSpaceRelease(cs);
-    CGContextRestoreGState(c);
-}
-
 // A stroked ring whose strength follows one axis: c0 at the start, c1 and c2 in between, c3 at the end,
 // reached after `f` of the way. Vertical: strong along the top and bottom edges, weak down the sides (the
 // reference's specular). Horizontal: the other way round (its dark outline sits on the sides).
