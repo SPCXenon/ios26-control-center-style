@@ -73,6 +73,7 @@ static NSArray<NSArray<NSString *> *> *LGLogEntries(void) {
         @[@"press", @"ios26ccstyle-press.txt"],
         @[@"now playing tree", @"ios26ccstyle-expanded-np.txt"],
         @[@"expanded module tree", @"ios26ccstyle-expanded-dump.txt"],
+        @[@"Wi-Fi / Bluetooth list", @"ios26ccstyle-menu-dump.txt"],
         @[@"stock animations", @"ios26ccstyle-anim-log.txt"],
         @[@"style report", @"ios26ccstyle-style.txt"],
         @[@"frame times", @"ios26ccstyle-perf.txt"],

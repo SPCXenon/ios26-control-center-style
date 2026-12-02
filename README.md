@@ -1,4 +1,4 @@
-# iOS 26 Control Center Style 0.4.26
+# iOS 26 Control Center Style 0.4.27
 
 Liquid Glass look for the iOS 18 Control Center. Rootless · arm64e · SpringBoard only (iPhone XS, iOS 18.5, Dopamine).
 
@@ -43,7 +43,7 @@ clears the dumps but keeps the guard, the launch breadcrumbs and the migration n
 | `ios26ccstyle-launch.txt`, `-launch-previous.txt` | every step of the last SpringBoard launch from the constructor, and the launch before it (kept because a crash restarts SpringBoard and would overwrite it); the last line is the step a boot that safe-moded died in, `alive: 30 s, launch path clean` means the whole launch path finished |
 | `ios26ccstyle-style.txt` | one line per styled view: class, **profile**, radius, frame, on-screen rect, backdrop luminance, what was drawn |
 | `ios26ccstyle-perf.txt` | calls, average and worst ms for the style pass and the backdrop walk |
-| `ios26ccstyle-scroll.txt`, `-module-dump.txt`, `-tile-chain.txt`, `-expanded-*.txt`, `-edit.txt`, `-press.txt`, `-anim-log.txt` | view trees and animation inventory for the matching surface |
+| `ios26ccstyle-scroll.txt`, `-module-dump.txt`, `-tile-chain.txt`, `-expanded-*.txt`, `-menu-dump.txt` (the Wi-Fi/Bluetooth lists), `-edit.txt`, `-press.txt`, `-anim-log.txt` | view trees and animation inventory for the matching surface |
 | `ios26ccstyle-hooks.txt` | every hook that was installed, and every one that did not land with the reason (`missing class`, `missing selector`) |
 | `ios26ccstyle-guard.txt` | whether the crash-loop ladder stepped in, at which level, and what runs this boot |
 | `ios26ccstyle-calibrate.txt` | with *Tile/page colour calibration* on: mean tile colour next to mean page colour, per tile, so a build is compared to the reference as numbers |
@@ -78,7 +78,7 @@ not depend on what upstream did today), runs the linter, runs the host logic tes
 (`tests/test_logic.c` against `common/LGLogic.h`), builds the package, and fails if the package has a
 double `/var/jb` prefix or lacks the prefs bundle. Pushing a `v*` tag attaches the `.deb` to a GitHub
 release, which is the only copy that outlives the artifact window.
-Download the `IOS26CCStyle-rootless-deb-v0.4.26` artifact, extract the `.deb`, install with Sileo/Filza, and respring.
+Download the `IOS26CCStyle-rootless-deb-v0.4.27` artifact, extract the `.deb`, install with Sileo/Filza, and respring.
 
 ## Refraction glass (backboardd)
 `backboardd/` is a second tweak injected into `backboardd` that registers a Metal render pass in the render

@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.26
+// IOS26CCStyle 0.4.27
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.26"
+#define XC_VERSION "0.4.27"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -1868,6 +1868,89 @@ static void DumpExpanded(UIView *v) {
     LGWriteDiagnostic(name, out);
 }
 
+// Debug: the Wi-Fi / Bluetooth lists (the network and device pop-ups) are drawn by UIKit in a window of
+// their own, outside the Control Center page, so no tile hook ever sees them. While the page is up a
+// 0.4 s timer looks through every window of the app for a menu-like view and writes its whole tree with
+// the properties a copy needs: geometry, corner, material filters, shadow, label fonts and colours.
+static __weak UIView *gMenuWatchRoot;
+static NSString *gMenuWatchLast;
+
+static BOOL LooksLikeMenu(UIView *v) {
+    NSString *n = NSStringFromClass(v.class);
+    return [n containsString:@"ContextMenu"] || [n containsString:@"MenuList"] || [n containsString:@"MenuView"] ||
+           [n containsString:@"ActionsList"] || [n containsString:@"ActionsView"] || [n containsString:@"MorphingPlatter"] ||
+           [n containsString:@"Popover"] || [n containsString:@"CCUIMenu"] || [n containsString:@"ConnectivityMenu"];
+}
+
+static void MenuProps(NSMutableString *out, UIView *v, int depth, int *budget) {
+    if (depth > 14 || (*budget)-- <= 0) return;
+    CALayer *l = v.layer;
+    NSMutableString *x = [NSMutableString string];
+    if ([v isKindOfClass:UILabel.class]) {
+        UILabel *lab = (UILabel *)v;
+        [x appendFormat:@" text=\"%@\" font=%@ color=%@ lines=%ld", lab.text, lab.font, lab.textColor, (long)lab.numberOfLines];
+    } else if ([v isKindOfClass:UIImageView.class]) {
+        UIImageView *iv = (UIImageView *)v;
+        [x appendFormat:@" img=%@ tint=%@ mode=%ld", iv.image, iv.tintColor, (long)iv.contentMode];
+    } else if ([v isKindOfClass:UIScrollView.class]) {
+        UIScrollView *sv = (UIScrollView *)v;
+        [x appendFormat:@" content=%@ inset=%@", NSStringFromCGSize(sv.contentSize), NSStringFromUIEdgeInsets(sv.contentInset)];
+    }
+    NSString *fl = l.filters.count ? [[NSString stringWithFormat:@"%@", l.filters] stringByReplacingOccurrencesOfString:@"\n" withString:@" "] : @"-";
+    NSString *sub = @"";
+    for (CALayer *sl in l.sublayers) {
+        NSString *cn = NSStringFromClass(sl.class);
+        if (![cn isEqualToString:@"_UIViewLayer"] && ![cn isEqualToString:@"CALayer"]) sub = [sub stringByAppendingFormat:@"%@ ", cn];
+    }
+    [out appendFormat:@"%*s%@ f=%@ a=%.2f hid=%d clip=%d r=%.1f curve=%@ bg=%@ border=%.1f/%@ shadow=%.2f/%.1f/%@/%@ filters=%@ comp=%@ layers=[%@]%@\n",
+     depth * 2, "", NSStringFromClass(v.class), NSStringFromCGRect(v.frame), v.alpha, v.hidden, l.masksToBounds, l.cornerRadius,
+     l.cornerCurve, v.backgroundColor, l.borderWidth, l.borderColor ? [UIColor colorWithCGColor:l.borderColor] : @"-",
+     l.shadowOpacity, l.shadowRadius, NSStringFromCGSize(l.shadowOffset), l.shadowColor ? [UIColor colorWithCGColor:l.shadowColor] : @"-",
+     fl, l.compositingFilter ?: @"-", sub, x];
+    for (UIView *s in v.subviews) MenuProps(out, s, depth + 1, budget);
+}
+
+static void MenuWatchTick(void) {
+    UIView *root = gMenuWatchRoot;
+    if (!gDebugDump || !root.window) return;           // only while the page is up
+    NSMutableString *out = [NSMutableString string];
+    int budget = 600;
+    NSMutableArray<UIWindow *> *wins = [NSMutableArray array];
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes)
+        if ([sc isKindOfClass:UIWindowScene.class]) [wins addObjectsFromArray:((UIWindowScene *)sc).windows];
+    for (UIWindow *w in wins) {
+        if (w.hidden) continue;
+        NSMutableArray *hits = [NSMutableArray array];
+        NSMutableArray *queue = [NSMutableArray arrayWithObject:w];
+        int seen = 0;
+        while (queue.count && seen++ < 400) {
+            UIView *q = queue.firstObject; [queue removeObjectAtIndex:0];
+            if (q != w && LooksLikeMenu(q)) { [hits addObject:q]; continue; }
+            [queue addObjectsFromArray:q.subviews];
+        }
+        for (UIView *h in hits) {
+            [out appendFormat:@"== window %@ level=%.0f frame=%@ scale=%.1f\n", NSStringFromClass(w.class), w.windowLevel,
+             NSStringFromCGRect(w.frame), w.screen.scale];
+            UIView *top = h;
+            for (int i = 0; i < 3 && top.superview && top.superview != w; i++) top = top.superview;   // keep the wrapper and shadow
+            MenuProps(out, top, 0, &budget);
+        }
+    }
+    if (!out.length || [out isEqualToString:gMenuWatchLast]) return;
+    gMenuWatchLast = [out copy];
+    LGWriteDiagnostic(@"ios26ccstyle-menu-dump.txt", out);
+}
+
+static void StartMenuWatch(UIView *root) {
+    gMenuWatchRoot = root;
+    static dispatch_source_t timer;
+    if (timer || !gDebugDump) return;
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), 400 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{ MenuWatchTick(); });
+    dispatch_resume(timer);
+}
+
 // Debug: where a Wi-Fi / Bluetooth tile sits in the page and in what order its siblings are drawn,
 // written every time such a tile lands in a window. Shows whether glass, fill or material ends up
 // in the wrong place after the page is reopened.
@@ -2226,7 +2309,7 @@ static void ApplyStyle(UIView *v, CCKind kind) {
     if (!gTracked) gTracked = [NSHashTable weakObjectsHashTable];
     [gTracked addObject:v];
 
-    if (kind == CCKindContainer) { DecorateMenus(v); DumpExpanded(v); }
+    if (kind == CCKindContainer) { DecorateMenus(v); DumpExpanded(v); StartMenuWatch(v); }
     ReportStyle(v, profile, r, glassOn, decorOn);
     LGCalibrate(v, r);
     PerfAdd("style", PerfNowMS() - perfStart);
