@@ -1899,19 +1899,11 @@ static void ourCustomRender13(void *self, void *filter, void *layer, void *ctx,
         return;
     }
 
-    static thread_local MTLRenderPassDescriptor *pass = nil;
-    if (!pass) {
-        pass = [[MTLRenderPassDescriptor alloc] init];
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    }
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = destTex;
-    pass.colorAttachments[0].loadAction =
-        (destTex.width == w && destTex.height == h)
-            ? MTLLoadActionDontCare
-            : MTLLoadActionLoad;
-
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:pass];
-    pass.colorAttachments[0].texture = nil; // avoid retaining destTex across frames
     if (!enc) { lglog("ourCustomRender13: nil render encoder"); return; }
     [enc setRenderPipelineState:renderPipeline];
     [enc setFragmentTexture:glassSourceTexture atIndex:0];
