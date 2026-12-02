@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.28
+// IOS26CCStyle 0.4.29
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.28"
+#define XC_VERSION "0.4.29"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -3034,6 +3034,138 @@ static void new_addAnimation(CALayer *self, SEL _cmd, CAAnimation *anim, NSStrin
     LogCCAnimation((UIView *)d, anim, key);
 }
 
+// MARK: - Wi-Fi / Bluetooth lists --------------------------------------------
+// The list that opens from a connectivity tile (networks, devices, the Focus modes ...) is a stock card:
+// a material, a header with the module icon and title, a scrolling list of CCUIMenuModuleItemView rows
+// and a settings row under a separator. The reference has the list alone: glass card, rows starting at
+// the top, no header, no separators between rows, a pill for the row under the finger, the settings row
+// left aligned under one faint line. The card's content view is laid out by its view controller; the
+// layout is changed in a subclass of that view made at run time (the controller still does its own work
+// first), so nothing depends on a controller class name.
+static const void *kMenuRowAnimKey = &kMenuRowAnimKey;
+static Class gMenuContentClass, gMenuContentSuper;
+
+static void LayoutMenuContent(UIView *content) {
+    if (!gEnabled || !gStyleMenus) return;
+    CGFloat W = content.bounds.size.width, H = content.bounds.size.height;
+    if (W < 100.0 || H < 100.0) return;
+    UIView *list = nil, *footer = nil;
+    NSMutableArray<UIView *> *thin = [NSMutableArray array];
+    for (UIView *s in content.subviews) {
+        if ([s isKindOfClass:UILabel.class]) { s.hidden = YES; continue; }                     // header title and status line
+        if ([s isKindOfClass:UIActivityIndicatorView.class]) continue;
+        if (s.bounds.size.height < 1.5 && !s.subviews.count) { [thin addObject:s]; continue; } // separators
+        if ([NSStringFromClass(s.class) isEqualToString:@"CCUIMenuModuleItemView"]) { footer = s; continue; }
+        if (s.bounds.size.height > 60.0) list = s;
+    }
+    const CGFloat top = 12.0, footerH = 48.0, bottomPad = 6.0;
+    CGFloat footerY = footer ? H - footerH - bottomPad : H - bottomPad;
+    for (UIView *t in thin) {
+        BOOL header = t.frame.origin.y < H * 0.5;
+        if (header) { t.hidden = YES; continue; }
+        t.hidden = NO;
+        t.frame = CGRectMake(0, footerY - 0.5, W, t.bounds.size.height);
+    }
+    if (footer && !CGRectEqualToRect(footer.frame, CGRectMake(0, footerY, W, footerH))) footer.frame = CGRectMake(0, footerY, W, footerH);
+    if (list) {
+        CGRect lf = CGRectMake(0, top, W, MAX(0.0, footerY - 0.5 - top));
+        if (!CGRectEqualToRect(list.frame, lf)) list.frame = lf;
+        for (UIView *c in list.subviews)
+            if (([c isKindOfClass:UIScrollView.class] || c.bounds.size.height > 60.0) && !CGRectEqualToRect(c.frame, list.bounds)) c.frame = list.bounds;
+    }
+    // the card itself: glass, like the tiles
+    UIView *panel = content.superview;
+    if (panel && gGlass > 0.001) SyncGlassIn(panel, YES, panel.subviews.count ? MAX(20.0, MIN(40.0, [panel.subviews.firstObject layer].cornerRadius ?: 34.0)) : 34.0,
+                                             IsDarkUI(panel), 0);
+}
+
+static void menuContentLayout(UIView *self, SEL _cmd) {
+    ((void (*)(UIView *, SEL))class_getMethodImplementation(gMenuContentSuper, _cmd))(self, _cmd);
+    LayoutMenuContent(self);
+}
+
+static void AdoptMenuContent(UIView *content) {
+    if (!content || [content class] != UIView.class) return;   // a KVO'd or already swapped class is left alone
+    if (!gMenuContentClass) {
+        gMenuContentSuper = UIView.class;
+        Class c = objc_allocateClassPair(UIView.class, "XCMenuContentView", 0);
+        if (!c) return;
+        class_addMethod(c, @selector(layoutSubviews), (IMP)menuContentLayout, "v@:");
+        objc_registerClassPair(c);
+        gMenuContentClass = c;
+    }
+    object_setClass(content, gMenuContentClass);
+    [content setNeedsLayout];
+}
+
+// Rows fall in one after another, a few points and a short fade, as the card opens.
+static void AnimateMenuRow(UIView *item) {
+    if (!MotionAllowed() || objc_getAssociatedObject(item, kMenuRowAnimKey)) return;
+    objc_setAssociatedObject(item, kMenuRowAnimKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSUInteger i = 7;
+    if ([item.superview isKindOfClass:UIStackView.class]) {
+        i = [((UIStackView *)item.superview).arrangedSubviews indexOfObject:item];
+        if (i == NSNotFound) i = 0;
+    }
+    i = MIN(i, (NSUInteger)8);
+    CFTimeInterval begin = CACurrentMediaTime() + 0.05 + 0.028 * (double)i;
+    CASpringAnimation *y = Spring(@"transform.translation.y", 14.0, 0.0, 27.0, 260.0);   // ratio about 0.85: settles, no wobble
+    y.beginTime = begin; y.fillMode = kCAFillModeBackwards;
+    CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    a.fromValue = @0.0; a.toValue = @1.0; a.duration = 0.2;
+    a.beginTime = begin; a.fillMode = kCAFillModeBackwards;
+    a.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    [item.layer addAnimation:y forKey:@"xc.row.y"];
+    [item.layer addAnimation:a forKey:@"xc.row.a"];
+}
+
+static void StyleMenuItem(UIView *item, BOOL entering) {
+    if (!gEnabled || !gStyleMenus || !item.window) return;
+    UIView *content = nil;
+    for (UIView *c = item; c.superview && !content;) {
+        UIView *p = c.superview;
+        if (p.superview) for (UIView *s in p.superview.subviews) if (IsExactMaterial(s)) { content = p; break; }
+        c = p;
+        if (!p.superview || [p isKindOfClass:UIWindow.class]) break;
+    }
+    if (content) AdoptMenuContent(content);
+
+    CGSize b = item.bounds.size;
+    BOOL footer = item.superview == content;
+    NSMutableArray<UIView *> *labs = [NSMutableArray array];
+    BOOL icon = NO;
+    for (UIView *s in item.subviews) {
+        NSString *n = NSStringFromClass(s.class);
+        if ([n isEqualToString:@"BSUIEmojiLabelView"]) { [labs addObject:s]; continue; }
+        if ([s isKindOfClass:UIImageView.class] && !s.hidden && s.alpha > 0.05) { icon = YES; continue; }
+        if (s.bounds.size.height < 1.5) { s.hidden = !footer; continue; }                        // the row separators
+        if (s.bounds.size.height > 20.0 && s.bounds.size.width >= b.width - 1.0) {                // the press highlight
+            CGRect hf = CGRectInset(item.bounds, 8.0, 2.0);
+            if (!CGRectEqualToRect(s.frame, hf)) s.frame = hf;
+            s.layer.cornerCurve = kCACornerCurveContinuous;
+            s.layer.cornerRadius = hf.size.height / 2.0;
+            s.layer.masksToBounds = YES;
+        }
+    }
+    if (labs.count) {
+        UIView *title = labs[0], *sub = labs.count > 1 ? labs[1] : nil;
+        CGFloat th = title.bounds.size.height, sh = sub ? sub.bounds.size.height : 0.0;
+        CGFloat total = th + (sh > 0.5 ? 2.0 + sh : 0.0);
+        CGFloat x = (icon && !footer) ? title.frame.origin.x : 28.0;
+        CGFloat w = MAX(40.0, b.width - x - 20.0);
+        CGFloat y0 = floor((b.height - total) / 2.0);
+        title.frame = CGRectMake(x, y0, w, th);
+        if (sub) sub.frame = CGRectMake(x, y0 + th + 2.0, w, sh);
+        if (footer) for (UIView *l in title.subviews) if ([l isKindOfClass:UILabel.class]) ((UILabel *)l).textAlignment = NSTextAlignmentLeft;
+    }
+    if (entering) AnimateMenuRow(item);
+}
+
+static void (*orig_mi_layout)(UIView *, SEL);
+static void new_mi_layout(UIView *self, SEL _cmd) { orig_mi_layout(self, _cmd); StyleMenuItem(self, NO); }
+static void (*orig_mi_window)(UIView *, SEL);
+static void new_mi_window(UIView *self, SEL _cmd) { orig_mi_window(self, _cmd); StyleMenuItem(self, YES); }
+
 DEFINE_HOOKS(ModuleFill,   CCKindModuleFill)
 DEFINE_HOOKS(Container,    CCKindContainer)
 DEFINE_HOOKS(Template,     CCKindModule)
@@ -3697,6 +3829,9 @@ static void IOS26CCStyleInit(void) {
         Install_Container   ("CCUIContentModuleContentContainerView");
         LGLaunchStep("hook CCUIControlTemplateView");
         Install_Template    ("CCUIControlTemplateView");
+        LGLaunchStep("hook CCUIMenuModuleItemView");
+        InstallHook("CCUIMenuModuleItemView", @selector(layoutSubviews), (IMP)new_mi_layout, (IMP *)&orig_mi_layout);
+        InstallHook("CCUIMenuModuleItemView", @selector(didMoveToWindow), (IMP)new_mi_window, (IMP *)&orig_mi_window);
         LGLaunchStep("hook CCUIButtonModuleView");
         Install_ButtonModule("CCUIButtonModuleView");
         LGLaunchStep("hook CCUIAccessoryButton");
