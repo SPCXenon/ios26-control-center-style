@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.31
+// IOS26CCStyle 0.4.32
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.31"
+#define XC_VERSION "0.4.32"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -1302,8 +1302,20 @@ static void RemoveGlass(UIView *mat) {
     mat.hidden = NO;
 }
 
+// The feather blur strip of the header pocket is chrome, never a tile or card (the + and power buttons next
+// to it keep their own glass).
+static BOOL InHeaderChrome(UIView *v) {
+    for (int i = 0; v && i < 6; i++, v = v.superview) {
+        NSString *n = NSStringFromClass(v.class);
+        if ([n isEqualToString:@"SBFFeatherBlurView"] || [n isEqualToString:@"CCUIHeaderPocketView"]) return YES;
+        if ([n hasPrefix:@"CCUIRoundButton"] || [n isEqualToString:@"CCUIAccessoryButton"] || [n isEqualToString:@"CCUIPowerButton"]) return NO;
+    }
+    return NO;
+}
+
 static void SyncGlassIn(UIView *root, BOOL want, CGFloat radius, BOOL dark, int depth) {
     if (depth > 2) return;
+    if (InHeaderChrome(root)) return;
     NSString *rn = NSStringFromClass(root.class);
     if ([rn hasPrefix:@"MRU"] && ([rn containsString:@"Volume"] || [rn containsString:@"Artwork"])) want = NO;   // the empty-artwork placeholder keeps its stock look
     for (UIView *s in [root.subviews copy]) {
@@ -1400,6 +1412,7 @@ static void SyncPanelGlass(UIView *v, CGFloat radius, BOOL dark, BOOL want) {
         }
         if (!fullGlass) card = FindPanelCard(v, 0);
     }
+    if (card && InHeaderChrome(card)) card = nil;
     if (!card) {
         if (pg) { [pg removeFromSuperview]; objc_setAssociatedObject(v, kPanelGlassKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
         if (!(want && sz.height > 240.0 && MIN(sz.width, sz.height) > 200.0)) HideInnerGlass(v, nil, NO, 0);
@@ -1438,7 +1451,7 @@ static void PruneStrayGlass(UIWindow *w) {
     for (UIView *g in gGlassViews.allObjects) {
         if (!g.window || g.hidden || ![g isKindOfClass:XCGlassView.class]) continue;
         CGRect r = [g convertRect:g.bounds toView:nil];
-        BOOL strip = r.size.width >= ws.width * 0.9 && r.size.height < ws.height * 0.5;
+        BOOL strip = r.size.width >= ws.width * 0.9 && r.size.height < ws.height * 0.5 && InHeaderChrome(g);
         BOOL page  = r.size.height >= ws.height * 0.75;
         if (!strip && !page) continue;
         g.hidden = YES;
@@ -3085,7 +3098,7 @@ static void MenuLog(NSString *line) {
 static void LayoutMenuContent(UIView *content) {
     if (!gEnabled || !gStyleMenus) return;
     CGFloat W = content.bounds.size.width, H = content.bounds.size.height;
-    if (W < 100.0 || H < 100.0) return;
+    if (W < 250.0 || H < 250.0) return;   // a tile that uses the row class (Focus, Screen Mirroring) is not a list card
     UIView *list = nil, *footer = nil;
     NSMutableArray<UIView *> *thin = [NSMutableArray array];
     for (UIView *s in content.subviews) {
@@ -3176,6 +3189,7 @@ static void StyleMenuItem(UIView *item, BOOL entering) {
         c = p;
         if (!p.superview || [p isKindOfClass:UIWindow.class]) break;
     }
+    if (content && (content.bounds.size.width < 250.0 || content.bounds.size.height < 250.0)) return;   // a tile, not a list card
     if (content) AdoptMenuContent(content);
     static int traced;
     if (gDebugDump && traced < 6) {
