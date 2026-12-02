@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.29
+// IOS26CCStyle 0.4.30
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.29"
+#define XC_VERSION "0.4.30"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -2101,6 +2101,7 @@ static void DumpEditMode(UIView *bg) {
 }
 
 static void ApplyStyle(UIView *v, CCKind kind);
+static void EnsureMenuItemHooks(void);
 
 // The expanded volume / mute panel is a 321x360 container holding a 135 pt wide pill (plus a hidden
 // twin). The container itself has no visible shape in stock iOS, so it gets no rim, glass or corner.
@@ -2219,6 +2220,7 @@ static void ReportStyle(UIView *v, LGProfile p, CGFloat radius, BOOL glass, BOOL
 }
 
 static void ApplyStyle(UIView *v, CCKind kind) {
+    EnsureMenuItemHooks();
     if (!v.window) return;
     ApplyBackground(v);
     if (kind == CCKindModuleFill) {
@@ -3045,6 +3047,13 @@ static void new_addAnimation(CALayer *self, SEL _cmd, CAAnimation *anim, NSStrin
 static const void *kMenuRowAnimKey = &kMenuRowAnimKey;
 static Class gMenuContentClass, gMenuContentSuper;
 
+static void MenuLog(NSString *line) {
+    static NSMutableString *acc;
+    if (!acc) acc = [NSMutableString string];
+    [acc appendString:line];
+    LGWriteDiagnostic(@"ios26ccstyle-menu-style.txt", acc);
+}
+
 static void LayoutMenuContent(UIView *content) {
     if (!gEnabled || !gStyleMenus) return;
     CGFloat W = content.bounds.size.width, H = content.bounds.size.height;
@@ -3129,9 +3138,17 @@ static void StyleMenuItem(UIView *item, BOOL entering) {
         if (!p.superview || [p isKindOfClass:UIWindow.class]) break;
     }
     if (content) AdoptMenuContent(content);
+    static int traced;
+    if (gDebugDump && traced < 6) {
+        traced++;
+        MenuLog([NSString stringWithFormat:@"row #%d content=%@ class=%@ footer=%d panel=%@\n", traced,
+                          content ? @"found" : @"MISSING", content ? NSStringFromClass(object_getClass(content)) : @"-",
+                          item.superview == content, content.superview.subviews]);
+    }
 
     CGSize b = item.bounds.size;
     BOOL footer = item.superview == content;
+    if (footer && content) LayoutMenuContent(content);   // the controller may lay the card out after the card view did: once more after the settings row
     NSMutableArray<UIView *> *labs = [NSMutableArray array];
     BOOL icon = NO;
     for (UIView *s in item.subviews) {
@@ -3165,6 +3182,17 @@ static void (*orig_mi_layout)(UIView *, SEL);
 static void new_mi_layout(UIView *self, SEL _cmd) { orig_mi_layout(self, _cmd); StyleMenuItem(self, NO); }
 static void (*orig_mi_window)(UIView *, SEL);
 static void new_mi_window(UIView *self, SEL _cmd) { orig_mi_window(self, _cmd); StyleMenuItem(self, YES); }
+
+// The row class lives in a framework that may load after this tweak starts (the list opens from a module
+// the page loads on demand), so the hook is tried again every time the page styles something until it lands.
+static BOOL gMenuItemHooked;
+static void EnsureMenuItemHooks(void) {
+    if (gMenuItemHooked || !objc_getClass("CCUIMenuModuleItemView")) return;
+    BOOL a = InstallHook("CCUIMenuModuleItemView", @selector(layoutSubviews), (IMP)new_mi_layout, (IMP *)&orig_mi_layout);
+    BOOL b = InstallHook("CCUIMenuModuleItemView", @selector(didMoveToWindow), (IMP)new_mi_window, (IMP *)&orig_mi_window);
+    gMenuItemHooked = a && b;
+    MenuLog([NSString stringWithFormat:@"row hook installed=%d layout=%d window=%d\n", gMenuItemHooked, a, b]);
+}
 
 DEFINE_HOOKS(ModuleFill,   CCKindModuleFill)
 DEFINE_HOOKS(Container,    CCKindContainer)
@@ -3830,8 +3858,7 @@ static void IOS26CCStyleInit(void) {
         LGLaunchStep("hook CCUIControlTemplateView");
         Install_Template    ("CCUIControlTemplateView");
         LGLaunchStep("hook CCUIMenuModuleItemView");
-        InstallHook("CCUIMenuModuleItemView", @selector(layoutSubviews), (IMP)new_mi_layout, (IMP *)&orig_mi_layout);
-        InstallHook("CCUIMenuModuleItemView", @selector(didMoveToWindow), (IMP)new_mi_window, (IMP *)&orig_mi_window);
+        EnsureMenuItemHooks();
         LGLaunchStep("hook CCUIButtonModuleView");
         Install_ButtonModule("CCUIButtonModuleView");
         LGLaunchStep("hook CCUIAccessoryButton");
