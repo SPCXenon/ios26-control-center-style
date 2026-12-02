@@ -352,7 +352,7 @@ static void lglog(const char *fmt, ...) {
 #include <vector>
 #include <algorithm>
 #include <cmath>
-#include <fcntl.h>
+#include <atomic>
 
 static void *logResolveResult(const char *label, void *resolved) {
     if (resolved)
@@ -1330,9 +1330,8 @@ static LGHostParams g_hostParams[kHostCount];
 static uint32_t g_darkAtoms[kHostCount];
 static bool         g_hostParamsInit = false;
 
-// The prefs reload rewrites the host table while the render thread reads it. The reload holds this
-// lock for the whole rewrite, and the render path copies the entry it uses under the same lock, so a
-// frame can never see a half-written host (a radius from one build with a bezel from another).
+// The prefs reload rewrites the host table and route maps while the render thread reads them.
+// Both paths hold g_hostLock for the duration of access so a frame never sees a torn entry.
 static os_unfair_lock g_hostLock = OS_UNFAIR_LOCK_INIT;
 
 // Per-surface fail-soft: when a host keeps getting unusable input (a capture torn down mid-animation,
@@ -1340,15 +1339,15 @@ static os_unfair_lock g_hostLock = OS_UNFAIR_LOCK_INIT;
 // then costs that surface only, instead of the renderer taking the CALayer look away with it.
 static bool g_hostDisabled[LGHostIdentifierCount];
 static int  g_hostFailures[LGHostIdentifierCount];
-static float        g_fresnelGlareStrength = 0.8f;
-static float        g_coverSheetCornerRadiusPoints = 64.0f;
+static std::atomic<float> g_fresnelGlareStrength{0.8f};
+static std::atomic<float> g_coverSheetCornerRadiusPoints{64.0f};
+static std::atomic<float> g_glassBlurPoints{20.0f};
+static std::atomic<bool>  g_debugSampleGrid{false};
 
 // Only the Control Center surface is ever attached by SpringBoard (the tweak asks for
 // `xenon.liquidglass.cc.r<n>`); the rest of the Liquid (Gl)ass host table (dock, keyboard, tab
 // bar, alerts, app icons, the prefs widgets ...) is kept so the geometry table and the pref keys
-// stay compatible, but it is not registered. Previously every one of the ~30 hosts interned its
-// base, refresh, dark and 17 radius-step atoms - thousands of filters added to the render
-// server's table at startup for surfaces this package never draws.
+// stay compatible, but it is not registered.
 static bool lgHostIsUsed(int host) {
     if (host <= 0) return true;   // Default: the root descriptor, also the fallback route
     return strcmp(kHostDefaults[host].prefPrefix, "ControlCenter") == 0;
@@ -1361,31 +1360,48 @@ static std::unordered_map<uint32_t, LGHostRoute> g_refreshRoutes;
 static const int kDynamicRadiusSteps = 32;
 
 static bool lgUsesDynamicRadiusRoute(int host) {
-
     return strcmp(kHostDefaults[host].prefPrefix, "Clock") != 0;
 }
 
-static const LGHostParams *lgHostParamsForAtom(uint32_t atom, bool *dark) {
+// Acquires g_hostLock internally and returns a thread-local copy so callers never race with
+// preference reloads or route map population.
+static const LGHostParams *lgHostParamsForAtom(uint32_t atom, bool *dark, bool *routedRadiusOut, int *routeHostOut) {
+    static thread_local LGHostParams resolvedCopy;
     if (dark) *dark = false;
+    if (routedRadiusOut) *routedRadiusOut = false;
+    if (routeHostOut) *routeHostOut = -1;
+
+    os_unfair_lock_lock(&g_hostLock);
     auto route = g_radiusRoutes.find(atom);
     if (route != g_radiusRoutes.end()) {
-        static thread_local LGHostParams routed;
-        routed = g_hostParams[route->second.host];
-        routed.radiusRatio = route->second.radiusRatio;
+        resolvedCopy = g_hostParams[route->second.host];
+        resolvedCopy.radiusRatio = route->second.radiusRatio;
         if (dark) *dark = route->second.dark;
-        return &routed;
+        if (routedRadiusOut) *routedRadiusOut = true;
+        if (routeHostOut) *routeHostOut = route->second.host;
+        os_unfair_lock_unlock(&g_hostLock);
+        return &resolvedCopy;
     }
     auto refreshRoute = g_refreshRoutes.find(atom);
     if (refreshRoute != g_refreshRoutes.end()) {
+        resolvedCopy = g_hostParams[refreshRoute->second.host];
         if (dark) *dark = refreshRoute->second.dark;
-        return &g_hostParams[refreshRoute->second.host];
+        os_unfair_lock_unlock(&g_hostLock);
+        return &resolvedCopy;
     }
-    if (atom) for (int i = 1; i < kHostCount; i++)
-        if (g_hostParams[i].atom == atom || g_darkAtoms[i] == atom) {
-            if (dark) *dark = g_darkAtoms[i] == atom;
-            return &g_hostParams[i];
+    if (atom) {
+        for (int i = 1; i < kHostCount; i++) {
+            if (g_hostParams[i].atom == atom || g_darkAtoms[i] == atom) {
+                resolvedCopy = g_hostParams[i];
+                if (dark) *dark = (g_darkAtoms[i] == atom);
+                os_unfair_lock_unlock(&g_hostLock);
+                return &resolvedCopy;
+            }
         }
-    return &g_hostParams[0];
+    }
+    resolvedCopy = g_hostParams[0];
+    os_unfair_lock_unlock(&g_hostLock);
+    return &resolvedCopy;
 }
 
 static NSString *lgPrefsPath(void) {
@@ -1432,14 +1448,30 @@ static void lgReloadHostPrefs(void) {
     NSNumber *debugLogging = prefs[@"Debug.Logging.Enabled"];
     gLGBackboardDebugLogging = [debugLogging isKindOfClass:NSNumber.class]
         ? debugLogging.boolValue : false;
+
     NSNumber *fresnelStrength = prefs[@"Renderer.FresnelGlareStrength"];
-    g_fresnelGlareStrength = [fresnelStrength isKindOfClass:NSNumber.class]
-        ? fminf(1.0f, fmaxf(0.0f, fresnelStrength.floatValue)) : 0.8f;
-    g_coverSheetCornerRadiusPoints = 64.0f;
+    g_fresnelGlareStrength.store(
+        [fresnelStrength isKindOfClass:NSNumber.class]
+            ? fminf(1.0f, fmaxf(0.0f, fresnelStrength.floatValue)) : 0.8f,
+        std::memory_order_relaxed);
+
     NSNumber *coverSheetCornerRadius = prefs[@"CoverSheet.CornerRadius"];
-    if ([coverSheetCornerRadius isKindOfClass:[NSNumber class]]) {
-        g_coverSheetCornerRadiusPoints = fmaxf(0.0f, coverSheetCornerRadius.floatValue);
-    }
+    g_coverSheetCornerRadiusPoints.store(
+        [coverSheetCornerRadius isKindOfClass:NSNumber.class]
+            ? fmaxf(0.0f, coverSheetCornerRadius.floatValue) : 64.0f,
+        std::memory_order_relaxed);
+
+    NSNumber *blurRadius = prefs[@"glassBlurRadius"];
+    g_glassBlurPoints.store(
+        [blurRadius isKindOfClass:NSNumber.class]
+            ? fminf(40.0f, fmaxf(0.0f, roundf(blurRadius.floatValue * 100.0f) / 100.0f)) : 20.0f,
+        std::memory_order_relaxed);
+
+    NSNumber *sampleGrid = prefs[@"debugSampleGrid"];
+    g_debugSampleGrid.store(
+        [sampleGrid isKindOfClass:NSNumber.class] ? sampleGrid.boolValue : false,
+        std::memory_order_relaxed);
+
     int overrides = 0;
     os_unfair_lock_lock(&g_hostLock);
     for (int i = 0; i < kHostCount; i++) {
@@ -1517,35 +1549,6 @@ static void lgStartPrefsObserver(void) {
     CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
         NULL, lgPrefsReloadCallback, (__bridge CFStringRef)kLGPrefsReloadNote,
         NULL, CFNotificationSuspensionBehaviorCoalesce);
-}
-
-// Glass blur radius (points) from the tweak's preferences, re-read at most every 1.5 s.
-static float lgGlassBlurPoints(void) {
-    static float v = 20.0f;
-    static CFAbsoluteTime last = 0;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - last > 1.5) {
-        last = now;
-        NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.xenon.ios26ccstyle.plist"];
-        id n = d[@"glassBlurRadius"];
-        v = [n isKindOfClass:NSNumber.class] ? fminf(40.0f, fmaxf(0.0f, roundf([n floatValue] * 100.0f) / 100.0f)) : 20.0f;
-    }
-    return v;
-}
-
-// Debug: draw the sampling grid instead of glass, so the 1:1 mapping of the captured backdrop can be
-// checked against the wallpaper behind a tile.
-static bool lgDebugSampleGrid(void) {
-    static bool v = false;
-    static CFAbsoluteTime last = 0;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - last > 1.5) {
-        last = now;
-        NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:lgPrefsPath()];
-        id n = d[@"debugSampleGrid"];
-        v = [n isKindOfClass:NSNumber.class] ? [(NSNumber *)n boolValue] : false;
-    }
-    return v;
 }
 
 // Which host table entry a (possibly thread-local copy) pointer belongs to, by preference prefix.
@@ -1635,19 +1638,13 @@ static void ourCustomRender13(void *self, void *filter, void *layer, void *ctx,
     uint32_t ftype = filter
         ? *(uint32_t *)((uint8_t *)filter + g_filterAtomOffset) : 0;
     bool darkTint = false;
-    const LGHostParams *hp = lgHostParamsForAtom(ftype, &darkTint);
-    // Render-thread snapshot of the host entry (see g_hostLock).
-    LGHostParams hostCopy;
-    os_unfair_lock_lock(&g_hostLock);
-    hostCopy = *hp;
-    os_unfair_lock_unlock(&g_hostLock);
-    hp = &hostCopy;
+    bool routedRadius = false;
+    int routeHost = -1;
+    const LGHostParams *hp = lgHostParamsForAtom(ftype, &darkTint, &routedRadius, &routeHost);
     int hostIndex = lgHostIndexForParams(hp);
     float shortestF = fminf((float)w, (float)h);
 
-    auto radiusIt = g_radiusRoutes.find(ftype);
-    float radiusRatio = radiusIt != g_radiusRoutes.end()
-        ? radiusIt->second.radiusRatio : hp->radiusRatio;
+    float radiusRatio = hp->radiusRatio;
     lu.radius          = radiusRatio * shortestF;
     float pixelsPerPoint = fmaxf(0.1f, scale * 2.0f);
     lu.borderWidthPixels = pixelsPerPoint;
@@ -1658,24 +1655,24 @@ static void ourCustomRender13(void *self, void *filter, void *layer, void *ctx,
     lu.refractiveIndex    = hp->refractiveIndex;
     lu.dispersionStrength = hp->dispersionStrength;
     lu.fresnelGlareStrength = !strcmp(hp->prefPrefix, "Clock")
-        ? g_fresnelGlareStrength : 0.0f;
+        ? g_fresnelGlareStrength.load(std::memory_order_relaxed) : 0.0f;
     lu.tintColor          = darkTint ? simd_make_float4(hp->darkTintR, hp->darkTintG, hp->darkTintB, hp->darkTintStrength)
                                   : simd_make_float4(hp->tintR, hp->tintG, hp->tintB, hp->tintStrength);
 
-    lu.blurPx = !strcmp(hp->prefPrefix, "ControlCenter") ? lgGlassBlurPoints() * pixelsPerPoint : 0.0f;
-    lu.debugGrid = lgDebugSampleGrid() ? 1.0f : 0.0f;
+    lu.blurPx = !strcmp(hp->prefPrefix, "ControlCenter")
+        ? g_glassBlurPoints.load(std::memory_order_relaxed) * pixelsPerPoint : 0.0f;
+    lu.debugGrid = g_debugSampleGrid.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
     lgBreadcrumb(hp, ftype, w, h, scale);
 
     if (!strcmp(hp->prefPrefix, "Keyboard")) {
         static int keyboardGeometryLogs = 0;
         int logIndex = __sync_fetch_and_add(&keyboardGeometryLogs, 1);
         if (logIndex < 80) {
-            bool routedRadius = radiusIt != g_radiusRoutes.end();
             lglog("keyboard-geometry[%d] atom=0x%x tex=%llux%llu dark=%d "
                   "route=%d routeHost=%d hostRatio=%.6f selectedRatio=%.6f "
                   "radius=%.3f bezelWidth=%.3fpt bezel=%.3f",
                   logIndex, ftype, w, h, darkTint, routedRadius,
-                  routedRadius ? radiusIt->second.host : -1,
+                  routeHost,
                   hp->radiusRatio, radiusRatio, lu.radius,
                   hp->bezelWidthPoints, lu.bezelWidth);
         }
@@ -1719,7 +1716,6 @@ static void ourCustomRender13(void *self, void *filter, void *layer, void *ctx,
             lu.bezelWidth = fminf(hp->bezelWidthPoints * pixelsPerPoint,
                                   shapeShortest * 0.5f);
         }
-
     }
 
     id<MTLTexture> clockMask = nil;
@@ -1737,23 +1733,20 @@ static void ourCustomRender13(void *self, void *filter, void *layer, void *ctx,
     } else if (!strcmp(hp->prefPrefix, "Keyboard")) {
         lu.useGlyphMask = 0.25f;
     } else if (!strcmp(hp->prefPrefix, "CoverSheet")) {
-
         lu.useGlyphMask = -1.f;
-        float coverSheetCornerRadiusPoints = g_coverSheetCornerRadiusPoints;
+        float coverSheetCornerRadiusPoints =
+            g_coverSheetCornerRadiusPoints.load(std::memory_order_relaxed);
         lu.radius = coverSheetCornerRadiusPoints * 2.0f;
         LGCoverSheetSharedState state = {};
         bool coverStateValid = LGCoverSheetReadSharedState(&state) && state.active;
         if (coverStateValid) {
             if (state.deviceOrientation == 2u) {
-
                 lu.lensOrigin = simd_make_float2(0.0f, 0.0f);
                 lu.useGlyphMask = -2.f;
             } else if (state.deviceOrientation == 3u) {
-
                 lu.lensOrigin = simd_make_float2(0.0f, 0.0f);
                 lu.useGlyphMask = -3.f;
             } else if (state.deviceOrientation == 4u) {
-
                 lu.lensOrigin = simd_make_float2(
                     state.originXRatio * (float)h,
                     state.originYRatio * (float)w);
@@ -1815,7 +1808,7 @@ static void ourCustomRender13(void *self, void *filter, void *layer, void *ctx,
     }
     __sync_lock_test_and_set(&g_hostFailures[hostIndex], 0);
 
-    if (g_radiusRoutes.find(ftype) != g_radiusRoutes.end()) {
+    if (routedRadius) {
         static int sPrefsGeometryLogs = 0;
         if (__sync_fetch_and_add(&sPrefsGeometryLogs, 1) < 20) {
             lglog("prefs render atom=0x%x tex=%llux%llu ratio=%.4f radius=%.2f bezel=%.2f",
@@ -1906,15 +1899,23 @@ static void ourCustomRender13(void *self, void *filter, void *layer, void *ctx,
         return;
     }
 
-    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    static thread_local MTLRenderPassDescriptor *pass = nil;
+    if (!pass) {
+        pass = [[MTLRenderPassDescriptor alloc] init];
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    }
     pass.colorAttachments[0].texture = destTex;
-    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].loadAction =
+        (destTex.width == w && destTex.height == h)
+            ? MTLLoadActionDontCare
+            : MTLLoadActionLoad;
+
     id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:pass];
+    pass.colorAttachments[0].texture = nil; // avoid retaining destTex across frames
     if (!enc) { lglog("ourCustomRender13: nil render encoder"); return; }
     [enc setRenderPipelineState:renderPipeline];
     [enc setFragmentTexture:glassSourceTexture atIndex:0];
-    [enc setFragmentTexture:clockMask atIndex:1];
+    [enc setFragmentTexture:(clockMask ?: glassSourceTexture) atIndex:1];
     [enc setFragmentBytes:&lu length:sizeof(lu) atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
@@ -2203,7 +2204,7 @@ static void lgRegisterCustomAtom(uint32_t atom, void *descriptor) {
     if (inserted) g_addFilter(atom, descriptor);
 }
 
-// registering before filter table exists breaks system blur, this became a tweak btw check out https://github.com/winaviation-tweaks/Blurless
+// registering before filter table exists breaks system blur
 static bool registerCustomFilter(void) {
     void **filterTableSlot = (void **)LGResolve_FilterTableSlot();
     if (!filterTableSlot) {
@@ -2337,66 +2338,94 @@ static bool registerCustomFilter(void) {
     lgStartPrefsObserver();
 
     int registeredHosts = 1;
+    os_unfair_lock_lock(&g_hostLock);
     g_hostParams[0].atom = atomId;
+    os_unfair_lock_unlock(&g_hostLock);
     lgRegisterCustomAtom(atomId, registrationDescriptor);
+
     NSString *rootRefreshName = [[NSString stringWithUTF8String:kHostDefaults[0].typeName]
         stringByAppendingString:@".refresh"];
     uint32_t rootRefreshAtom = g_internAtom(rootRefreshName.UTF8String);
     if (rootRefreshAtom) {
+        os_unfair_lock_lock(&g_hostLock);
         g_refreshRoutes[rootRefreshAtom] = { 0, false };
+        os_unfair_lock_unlock(&g_hostLock);
         lgRegisterCustomAtom(rootRefreshAtom, registrationDescriptor);
     }
+
     for (int i = 1; i < kHostCount; i++) {
         if (!lgHostIsUsed(i)) continue;
         registeredHosts++;
         uint32_t a = g_internAtom(kHostDefaults[i].typeName);
+        os_unfair_lock_lock(&g_hostLock);
         g_hostParams[i].atom = a;
+        os_unfair_lock_unlock(&g_hostLock);
         if (a && a != atomId) lgRegisterCustomAtom(a, registrationDescriptor);
+
         NSString *refreshName = [[NSString stringWithUTF8String:kHostDefaults[i].typeName]
             stringByAppendingString:@".refresh"];
         uint32_t refreshAtom = g_internAtom(refreshName.UTF8String);
         if (refreshAtom) {
+            os_unfair_lock_lock(&g_hostLock);
             g_refreshRoutes[refreshAtom] = { i, false };
+            os_unfair_lock_unlock(&g_hostLock);
             lgRegisterCustomAtom(refreshAtom, registrationDescriptor);
         }
+
         NSString *darkName = [[NSString stringWithUTF8String:kHostDefaults[i].typeName] stringByAppendingString:@".dark"];
         uint32_t da = g_internAtom(darkName.UTF8String);
+        os_unfair_lock_lock(&g_hostLock);
         g_darkAtoms[i] = da;
+        os_unfair_lock_unlock(&g_hostLock);
         if (da && da != a) lgRegisterCustomAtom(da, registrationDescriptor);
+
         NSString *darkRefreshName = [darkName stringByAppendingString:@".refresh"];
         uint32_t darkRefreshAtom = g_internAtom(darkRefreshName.UTF8String);
         if (darkRefreshAtom) {
+            os_unfair_lock_lock(&g_hostLock);
             g_refreshRoutes[darkRefreshAtom] = { i, true };
+            os_unfair_lock_unlock(&g_hostLock);
             lgRegisterCustomAtom(darkRefreshAtom, registrationDescriptor);
         }
+
         if (lgUsesDynamicRadiusRoute(i)) {
             for (int step = 0; step <= kDynamicRadiusSteps / 2; step++) {
                 NSString *radiusName = [[NSString stringWithUTF8String:kHostDefaults[i].typeName]
                     stringByAppendingFormat:@".r%d", step];
                 uint32_t ra = g_internAtom(radiusName.UTF8String);
                 if (ra) {
+                    os_unfair_lock_lock(&g_hostLock);
                     g_radiusRoutes[ra] = { i, (float)step / (float)kDynamicRadiusSteps, false };
+                    os_unfair_lock_unlock(&g_hostLock);
                     lgRegisterCustomAtom(ra, registrationDescriptor);
+
                     NSString *radiusRefreshName = [radiusName stringByAppendingString:@".refresh"];
                     uint32_t radiusRefreshAtom = g_internAtom(radiusRefreshName.UTF8String);
                     if (radiusRefreshAtom) {
+                        os_unfair_lock_lock(&g_hostLock);
                         g_radiusRoutes[radiusRefreshAtom] =
                             { i, (float)step / (float)kDynamicRadiusSteps, false };
+                        os_unfair_lock_unlock(&g_hostLock);
                         lgRegisterCustomAtom(radiusRefreshAtom, registrationDescriptor);
                     }
                 }
                 NSString *darkRadiusName = [radiusName stringByAppendingString:@".dark"];
                 uint32_t rda = g_internAtom(darkRadiusName.UTF8String);
                 if (rda) {
+                    os_unfair_lock_lock(&g_hostLock);
                     g_radiusRoutes[rda] = { i, (float)step / (float)kDynamicRadiusSteps, true };
+                    os_unfair_lock_unlock(&g_hostLock);
                     lgRegisterCustomAtom(rda, registrationDescriptor);
+
                     NSString *darkRadiusRefreshName =
                         [darkRadiusName stringByAppendingString:@".refresh"];
                     uint32_t darkRadiusRefreshAtom =
                         g_internAtom(darkRadiusRefreshName.UTF8String);
                     if (darkRadiusRefreshAtom) {
+                        os_unfair_lock_lock(&g_hostLock);
                         g_radiusRoutes[darkRadiusRefreshAtom] =
                             { i, (float)step / (float)kDynamicRadiusSteps, true };
+                        os_unfair_lock_unlock(&g_hostLock);
                         lgRegisterCustomAtom(darkRadiusRefreshAtom, registrationDescriptor);
                     }
                 }
@@ -2498,10 +2527,7 @@ static void lgCrashHandler(int sig, siginfo_t *si, void *ucv) {
         lgCrashStr(fd, "\n");
         close(fd);
     }
-    // The report is written; now the process has to die. Swallowing SIGSEGV/SIGBUS/SIGILL here left
-    // backboardd running on a corrupted render server and the fault turned up again somewhere else.
-    // Put back whatever was installed before (Apple's own reporter, normally), unblock the signal and
-    // take it again, so it terminates the way the system expects.
+    // The report is written; now the process has to die.
     sigaction(sig, &g_crashOld[sig], NULL);
     sigset_t unblocked;
     sigemptyset(&unblocked);
@@ -2539,8 +2565,6 @@ static void lgInstallCrashReporter(void) {
     int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP };
     for (int sig : sigs) sigaction(sig, &sa, &g_crashOld[sig]);
     NSSetUncaughtExceptionHandler(&lgCrashException);
-    // sigaltstack is per thread: threads created later keep the default stack, which is fine for
-    // ordinary faults and only matters for stack overflows.
 }
 
 __attribute__((constructor))
@@ -2574,10 +2598,6 @@ static void tweakInit(void) {
     lglog("===== LiquidGlass (backboardd) on iOS %ld.%ld.%ld =====",
           (long)osv.majorVersion, (long)osv.minorVersion, (long)osv.patchVersion);
 
-    // The QuartzCore layouts below are only known for iOS 14-18. 0.4.x extrapolated the offsets
-    // forward ("iOS > 18 keeps the 18 offsets"), which on a new build writes into the render server's
-    // own structures. An unsupported version gets no renderer at all; SpringBoard falls back to the
-    // plain CALayer look because the ready marker never appears.
     if (osv.majorVersion < 14 || osv.majorVersion > 18) {
         lglog("init: iOS %ld is not supported by this renderer (built for iOS 14-18), not loading",
               (long)osv.majorVersion);

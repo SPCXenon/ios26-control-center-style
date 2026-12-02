@@ -297,8 +297,7 @@ static void *matchAddFilterCallAt(uint32_t *p, uint32_t *limit, void **outCtx,
     for (int i = 1; i <= 4; i++) {
         if (p + i >= limit) break;
         if (isBL(p[i])) {
-            int32_t off = (int32_t)((p[i] & 0x03FFFFFF) << 2);
-            off = (off << 4) >> 4;
+            int64_t off = signExtend(p[i] & 0x03FFFFFFu, 26) << 2;
             void *blTarget = (uint8_t *)(p + i) + off;
             *outCtx = ctx;
             if (outAtom) *outAtom = decodeMOVZimm16(*p);
@@ -522,7 +521,6 @@ int LGResolve_RenderVtableSlot(void * const *vtable, int maxSlots) {
     if (!vtable) return -1;
 
     for (int i = 0; i + 1 < maxSlots; i++) {
-
         uint32_t *fn = (uint32_t *)LGSymStripCode(vtable[i]);
         if (!fn || !LGSymAddressInQuartzCoreImage((void *)fn)) continue;
 
@@ -616,8 +614,6 @@ static bool LGLooksLikeEdgeInfo(const uint32_t *fn) {
         bool strB    = (ins & 0xFFC00000u) == 0x39000000u;                        // strb w, [xn, #imm]
         if ((stpFp || strD || strX) && ((edgeMask >> rn) & 1)) edgeStore = true;
         if (strB && ((flagMask >> rn) & 1)) flagStore = true;
-        // a register overwritten by anything else stops being an alias (loads, adds, ...)
-        // is not tracked on purpose: bl/mov handling above covers the generated code shapes.
     }
     return edgeStore && flagStore;
 }
