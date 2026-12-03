@@ -363,6 +363,32 @@
 			<true/>
 		</dict>
 		<dict>
+			<key>PostNotification</key>
+			<string>com.xenon.ios26ccstyle/reload</string>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>1</integer>
+			<key>defaults</key>
+			<string>com.xenon.ios26ccstyle</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>specularStyle</string>
+			<key>label</key>
+			<string>Specular style</string>
+			<key>validTitles</key>
+			<array>
+				<string>iOS 26</string>
+				<string>Metallic</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>0</integer>
+				<integer>1</integer>
+			</array>
+		</dict>
+		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>

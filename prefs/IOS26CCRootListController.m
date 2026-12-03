@@ -136,15 +136,15 @@ static NSDictionary *PresetFor(NSString *name) {
     if ([name isEqualToString:@"ios27"]) return @{
         @"glassTint": @0.55, @"rimIntensity": @0.45, @"rimWidth": @0.7, @"sheen": @0.035,
         @"innerRim": @0.15, @"glow": @0.05, @"reflect": @0.6, @"edgeDark": @0.3,
-        @"chromaDispersion": @0.35, @"fillTint": @0.0, @"glassBlurRadius": @20 };
+        @"chromaDispersion": @0.35, @"fillTint": @0.0, @"glassBlurRadius": @20, @"specularStyle": @1 };
     if ([name isEqualToString:@"ios26"]) return @{
         @"glassTint": @0.80, @"rimIntensity": @0.60, @"rimWidth": @0.9, @"sheen": @0.07,
         @"innerRim": @0.25, @"glow": @0.09, @"reflect": @0.8, @"edgeDark": @0.45,
-        @"chromaDispersion": @0.55, @"fillTint": @0.04, @"glassBlurRadius": @12 };
+        @"chromaDispersion": @0.55, @"fillTint": @0.04, @"glassBlurRadius": @12, @"specularStyle": @0 };
     return @{
         @"glassTint": @0.55, @"rimIntensity": @0.7, @"rimWidth": @0.8, @"sheen": @0.06,
         @"innerRim": @0.2, @"glow": @0.12, @"reflect": @0.7, @"edgeDark": @0.35,
-        @"chromaDispersion": @0.45, @"fillTint": @0.0, @"glassBlurRadius": @14 };
+        @"chromaDispersion": @0.45, @"fillTint": @0.0, @"glassBlurRadius": @14, @"specularStyle": @1 };
 }
 
 @implementation IOS26CCRootListController

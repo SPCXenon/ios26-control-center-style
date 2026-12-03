@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.38
+// IOS26CCStyle 0.4.39
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.38"
+#define XC_VERSION "0.4.39"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -38,6 +38,7 @@ static BOOL    gStyleModules, gStyleButtons, gStyleSliders, gStyleMenus;
 static CGFloat gMaxRadius;     // corner radius cap for modules (pt)
 static CGFloat gMaxRadiusBig;  // the same for the big square tiles (2 x 2)
 static CGFloat gRim, gRimWidth;// rim light intensity 0…1, stroke width pt
+static NSInteger gSpecStyle;   // 0 = iOS 26 (lit corners), 1 = metallic (hairline along the top and bottom, hot corners)
 static CGFloat gSpecLen;       // how far the specular highlight runs around the outline 0…1
 static CGFloat gSheen, gTint;  // top sheen alpha, extra fill tint alpha
 // iOS 27-style master slider: 0 = ultra clear … 1 = fully tinted (default 0.5)
@@ -156,6 +157,7 @@ static void LoadPrefs(void) {
     gRim           = (CGFloat)PrefDouble(@"rimIntensity", 0.45, 0.0, 1.0);
     gRimWidth      = (CGFloat)PrefDouble(@"rimWidth", 0.7, 0.3, 2.5);
     gSpecLen       = (CGFloat)PrefDouble(@"specularLength", 0.4, 0.0, 1.0);
+    gSpecStyle     = (NSInteger)PrefDouble(@"specularStyle", 1, 0, 1);
     gSheen         = (CGFloat)PrefDouble(@"sheen", 0.035, 0.0, 0.2);
     gTint          = (CGFloat)PrefDouble(@"fillTint", 0.0, 0.0, 0.3);
     gInner         = (CGFloat)PrefDouble(@"innerRim", 0.15, 0.0, 1.0);
@@ -701,7 +703,7 @@ static UIImage *EdgeImage(CGFloat cap, CGFloat radius, BOOL dark, CGFloat scale)
     if (!gEdgeCache) gEdgeCache = [NSCache new];
     if (gEdgeCacheGen != gGeneration) { [gEdgeCache removeAllObjects]; gEdgeCacheGen = gGeneration; }
     BOOL contrast = IncreaseContrastOn();   // part of the cache key: the same shape, a stronger edge
-    NSString *key = [NSString stringWithFormat:@"%.0f|%.1f|%d|%.0f|%d", cap, radius, dark, scale, contrast];
+    NSString *key = [NSString stringWithFormat:@"%.0f|%.1f|%d|%.0f|%d|%ld", cap, radius, dark, scale, contrast, (long)gSpecStyle];
     UIImage *img = [gEdgeCache objectForKey:key];
     if (img) return img;
 
@@ -736,8 +738,33 @@ static UIImage *EdgeImage(CGFloat cap, CGFloat radius, BOOL dark, CGFloat scale)
                 StrokeEnds(c, size, radius, rimInset, gw[i], RimUI(a), RimUI(a * 0.12), RimUI(a * 0.12), RimUI(a), NO, radius);
             }
         }
-        if (gRim > 0.001) {
-            // metal: the light comes from the top left, so the top-left and the bottom-right corner shine and
+        if (gRim > 0.001 && gSpecStyle == 1) {
+            // metallic, after the iOS 26 dock close-up: a crisp bright hairline along the whole top and bottom
+            // edge that thins out down the sides, white-hot at the corners with a faint cool and warm tint, a
+            // soft bevel behind it and a thin dark line just inside
+            CGFloat m = MIN(1.0, rimE * 1.5);
+            const CGFloat bw[3] = { 1.6, 3.2, 5.0 };
+            const CGFloat ba[3] = { 0.16, 0.10, 0.06 };
+            for (int i = 0; i < 3; i++)
+                StrokeEnds(c, size, radius, rimInset, bw[i], RimUI(ba[i] * m), RimUI(ba[i] * m * 0.30),
+                           RimUI(ba[i] * m * 0.30), RimUI(ba[i] * m), NO, specFade);
+            StrokeEnds(c, size, radius, rimInset + gRimWidth + 0.3, 0.8, [UIColor colorWithWhite:0.0 alpha:MIN(0.30, 0.28 * m)],
+                       [UIColor colorWithWhite:0.0 alpha:0.06 * m], [UIColor colorWithWhite:0.0 alpha:0.06 * m],
+                       [UIColor colorWithWhite:0.0 alpha:MIN(0.30, 0.28 * m)], NO, specFade);
+            StrokeEnds(c, size, radius, rimInset, gRimWidth * 1.15, RimUID(0.95 * m * pk, -1), RimUI(0.40 * m * pk),
+                       RimUI(0.40 * m * pk), RimUID(0.95 * m * pk, 1), NO, specFade);
+            StrokeDiag(c, size, radius, rimInset, gRimWidth * 1.3, RimUI(0.85 * m * pk), RimUI(0.0), RimUI(0.0),
+                       RimUI(0.70 * m * pk), specFade * 0.8);
+            if (gDisp > 0.01) {
+                CGFloat da = MIN(0.45, 0.45 * gDisp * (0.5 + rimE));
+                CGFloat dw = MIN(4.0, MAX(1.6, radius * 0.08)) * (0.6 + 0.8 * gDisp);
+                UIColor *warm = [UIColor colorWithRed:1.00 green:0.62 blue:0.52 alpha:da];
+                UIColor *cool = [UIColor colorWithRed:0.45 green:0.72 blue:1.00 alpha:da];
+                StrokeEnds(c, size, radius, rimInset + gRimWidth * 0.9, dw, cool, [cool colorWithAlphaComponent:0],
+                           [warm colorWithAlphaComponent:0], warm, NO, specFade);
+            }
+        } else if (gRim > 0.001) {
+            // iOS 26: the light comes from the top left, so the top-left and the bottom-right corner shine and
             // the highlight dies away along the sides, as far as "Specular length" says; a soft bloom behind
             // the hot corners and a dark companion line just inside the highlight give it its edge
             CGFloat hi = 0.95 * pk * rimE, lo = 0.20 * pk * rimE;
@@ -3353,8 +3380,15 @@ static void LayoutMenuContent(UIView *content) {
         if ([s isKindOfClass:UIActivityIndicatorView.class]) continue;
         if (s.bounds.size.height < 1.5 && !s.subviews.count) { [thin addObject:s]; continue; } // separators
         if ([NSStringFromClass(s.class) isEqualToString:@"CCUIMenuModuleItemView"]) { footer = s; continue; }
-        if (s.bounds.size.height > 60.0) list = s;
+        if (s.bounds.size.height > 60.0) {
+            BOOL scrolls = NO;
+            for (UIView *c in s.subviews) if ([c isKindOfClass:UIScrollView.class]) { scrolls = YES; break; }
+            // the list holds the scroll view; any other tall view is a header (title, status, the glyph in its circle)
+            if (scrolls || !list) { if (scrolls && list && list != s) list.hidden = YES; list = s; }
+            else s.hidden = YES;
+        }
     }
+    if (list && list.hidden) list.hidden = NO;
     const CGFloat top = 12.0, footerH = 48.0, bottomPad = 6.0;
     CGFloat footerY = footer ? H - footerH - bottomPad : H - bottomPad;
     for (UIView *t in thin) {
@@ -3469,13 +3503,12 @@ static void LayoutMenuContent(UIView *content) {
 // The list opens from the tile that is touched: where that tile is, at the moment of the touch, is where
 // the card comes out of. (The card's content view sits next to the tile's fill in one panel.)
 static void MenuNoteTouch(UIWindow *w, UIEvent *e) {
-    if (!gMenuContentClass) return;
     for (UITouch *t in e.allTouches) {
         if (t.phase != UITouchPhaseBegan) continue;
         int depth = 0;
         for (UIView *a = t.view; a && depth < 10; a = a.superview, depth++) {
             for (UIView *s in a.subviews) {
-                if (object_getClass(s) != gMenuContentClass || s.bounds.size.width >= 250.0 || s.bounds.size.width < 20.0) continue;
+                if (!gMenuContentClass || object_getClass(s) != gMenuContentClass || s.bounds.size.width >= 250.0 || s.bounds.size.width < 20.0) continue;
                 objc_setAssociatedObject(s, kMenuSrcKey, [NSValue valueWithCGRect:[s convertRect:s.bounds toView:nil]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 if (!gPageAlphas) gPageAlphas = [NSMapTable weakToStrongObjectsMapTable];
                 [gPageAlphas removeAllObjects];
@@ -3484,6 +3517,15 @@ static void MenuNoteTouch(UIWindow *w, UIEvent *e) {
                 return;
             }
         }
+        // a button inside the connectivity page opens its list too: the page is noted before that touch
+        // fades the other tiles, whatever was touched
+        if (!MenuCardActiveIn(w)) {
+            if (!gPageAlphas) gPageAlphas = [NSMapTable weakToStrongObjectsMapTable];
+            [gPageAlphas removeAllObjects];
+            int budget = 1500;
+            SnapshotPageAlphas(w, 0, &budget);
+        }
+        return;
     }
 }
 
