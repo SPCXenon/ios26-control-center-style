@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.39
+// IOS26CCStyle 0.4.40
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.39"
+#define XC_VERSION "0.4.40"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -713,7 +713,7 @@ static UIImage *EdgeImage(CGFloat cap, CGFloat radius, BOOL dark, CGFloat scale)
     // the refracted edge is bright and busy: the highlight over it needs a little more to stay readable
     CGFloat rimE = MIN(1.0, gRim * gRimMul) * (contrast ? 1.35 : 1.0) * (gRefract ? 1.25 : 1.0);
     CGFloat pk   = MIN(1.0, 0.6 + 0.4 * rs);
-    CGFloat specFade = MIN(cap, radius * (0.4 + 1.6 * gSpecLen));   // how far the highlight runs down the sides
+    CGFloat specFade = MAX(1.0, MIN(cap, radius * (0.12 + 1.88 * gSpecLen)));   // how far the highlight runs down the sides
     BOOL wantOutline = gEdgeDark > 0.001;
     CGFloat olW = 0.5;                                   // the dark outline: the outermost half point
     CGFloat rimInset = wantOutline ? olW : 0.0;
@@ -739,29 +739,32 @@ static UIImage *EdgeImage(CGFloat cap, CGFloat radius, BOOL dark, CGFloat scale)
             }
         }
         if (gRim > 0.001 && gSpecStyle == 1) {
-            // metallic, after the iOS 26 dock close-up: a crisp bright hairline along the whole top and bottom
-            // edge that thins out down the sides, white-hot at the corners with a faint cool and warm tint, a
-            // soft bevel behind it and a thin dark line just inside
+            // metallic, after the iOS 26 dock close-up: a crisp bright hairline that is white-hot in the top-left
+            // and bottom-right corners and dies away along the edges as far as "Specular length" says (a faint
+            // line all the way round, small glints in the other two corners), a soft bevel behind it and a thin
+            // dark line just inside
             CGFloat m = MIN(1.0, rimE * 1.5);
             const CGFloat bw[3] = { 1.6, 3.2, 5.0 };
             const CGFloat ba[3] = { 0.16, 0.10, 0.06 };
             for (int i = 0; i < 3; i++)
-                StrokeEnds(c, size, radius, rimInset, bw[i], RimUI(ba[i] * m), RimUI(ba[i] * m * 0.30),
-                           RimUI(ba[i] * m * 0.30), RimUI(ba[i] * m), NO, specFade);
-            StrokeEnds(c, size, radius, rimInset + gRimWidth + 0.3, 0.8, [UIColor colorWithWhite:0.0 alpha:MIN(0.30, 0.28 * m)],
-                       [UIColor colorWithWhite:0.0 alpha:0.06 * m], [UIColor colorWithWhite:0.0 alpha:0.06 * m],
-                       [UIColor colorWithWhite:0.0 alpha:MIN(0.30, 0.28 * m)], NO, specFade);
-            StrokeEnds(c, size, radius, rimInset, gRimWidth * 1.15, RimUID(0.95 * m * pk, -1), RimUI(0.40 * m * pk),
-                       RimUI(0.40 * m * pk), RimUID(0.95 * m * pk, 1), NO, specFade);
-            StrokeDiag(c, size, radius, rimInset, gRimWidth * 1.3, RimUI(0.85 * m * pk), RimUI(0.0), RimUI(0.0),
-                       RimUI(0.70 * m * pk), specFade * 0.8);
+                StrokeDiag(c, size, radius, rimInset, bw[i], RimUI(ba[i] * m), RimUI(0.0), RimUI(0.0), RimUI(ba[i] * m * 0.7), specFade);
+            StrokeDiag(c, size, radius, rimInset + gRimWidth + 0.3, 0.8, [UIColor colorWithWhite:0.0 alpha:MIN(0.30, 0.28 * m)],
+                       [UIColor colorWithWhite:0.0 alpha:0.0], [UIColor colorWithWhite:0.0 alpha:0.0],
+                       [UIColor colorWithWhite:0.0 alpha:MIN(0.26, 0.24 * m)], specFade * 0.9);
+            StrokeDiag(c, size, radius, rimInset, gRimWidth * 1.15, RimUID(0.95 * m * pk, -1), RimUI(0.14 * m * pk),
+                       RimUI(0.14 * m * pk), RimUID(0.85 * m * pk, 1), specFade);
+            CGContextSaveGState(c);
+            CGContextTranslateCTM(c, size.width, 0.0);
+            CGContextScaleCTM(c, -1.0, 1.0);
+            StrokeDiag(c, size, radius, rimInset, gRimWidth, RimUI(0.38 * m * pk), RimUI(0.0), RimUI(0.0), RimUI(0.30 * m * pk), specFade * 0.6);
+            CGContextRestoreGState(c);
             if (gDisp > 0.01) {
                 CGFloat da = MIN(0.45, 0.45 * gDisp * (0.5 + rimE));
                 CGFloat dw = MIN(4.0, MAX(1.6, radius * 0.08)) * (0.6 + 0.8 * gDisp);
                 UIColor *warm = [UIColor colorWithRed:1.00 green:0.62 blue:0.52 alpha:da];
                 UIColor *cool = [UIColor colorWithRed:0.45 green:0.72 blue:1.00 alpha:da];
-                StrokeEnds(c, size, radius, rimInset + gRimWidth * 0.9, dw, cool, [cool colorWithAlphaComponent:0],
-                           [warm colorWithAlphaComponent:0], warm, NO, specFade);
+                StrokeDiag(c, size, radius, rimInset + gRimWidth * 0.9, dw, cool, [cool colorWithAlphaComponent:0],
+                           [warm colorWithAlphaComponent:0], warm, specFade);
             }
         } else if (gRim > 0.001) {
             // iOS 26: the light comes from the top left, so the top-left and the bottom-right corner shine and
@@ -841,7 +844,7 @@ static void ApplyDecor(UIView *v, CGRect b, CGFloat radius) {
     BOOL contrast = IncreaseContrastOn();
     if (contrast) wantEdges = YES;
 
-    CGFloat specRun = radius * (0.4 + 1.6 * gSpecLen);   // the highlight needs room in the corner pieces to run down the side
+    CGFloat specRun = radius * (0.12 + 1.88 * gSpecLen);   // the highlight needs room in the corner pieces to run down the side
     CGFloat cap = MAX(1.0, MIN(ceil(MAX(radius, specRun)) + 2.0, floor(shortSide / 2.0)));
     CGFloat scale = v.window.screen.scale > 0 ? v.window.screen.scale : UIScreen.mainScreen.scale;
 
