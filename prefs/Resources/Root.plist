@@ -228,6 +228,34 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
+			<string>Upper limit for the big square tiles (2 x 2): AirDrop, Wi-Fi, Bluetooth, Cellular, Focus and the like.</string>
+			<key>label</key>
+			<string>2 x 2 module corner radius</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.xenon.ios26ccstyle/reload</string>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>default</key>
+			<real>46.0</real>
+			<key>defaults</key>
+			<string>com.xenon.ios26ccstyle</string>
+			<key>isSegmented</key>
+			<false/>
+			<key>key</key>
+			<string>maxRadiusBig</string>
+			<key>max</key>
+			<real>70.0</real>
+			<key>min</key>
+			<real>16.0</real>
+			<key>showValue</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
 			<string>Specular rim, sheen, reflection streak and corner highlights.</string>
 			<key>label</key>
 			<string>Reflectivity</string>

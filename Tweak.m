@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.35
+// IOS26CCStyle 0.4.36
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.35"
+#define XC_VERSION "0.4.36"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -36,6 +36,7 @@ static double  gPageSpeed = 1.8, gPageFx = 60.0;     // open / close speed (x st
 static double  gSpringK = 380.0, gSpringD = 26.0;   // iOS 27 animation spring (stiffness, damping)
 static BOOL    gStyleModules, gStyleButtons, gStyleSliders, gStyleMenus;
 static CGFloat gMaxRadius;     // corner radius cap for modules (pt)
+static CGFloat gMaxRadiusBig;  // the same for the big square tiles (2 x 2)
 static CGFloat gRim, gRimWidth;// rim light intensity 0…1, stroke width pt
 static CGFloat gSheen, gTint;  // top sheen alpha, extra fill tint alpha
 // iOS 27-style master slider: 0 = ultra clear … 1 = fully tinted (default 0.5)
@@ -147,6 +148,7 @@ static void LoadPrefs(void) {
     gPageSpeed     = PrefDouble(@"pageSpeed", 1.8, 0.5, 3.0);
     gPageFx        = PrefDouble(@"pageEffect", 60.0, 0.0, 100.0);
     gMaxRadius     = (CGFloat)PrefDouble(@"maxRadius", 46.0, 16.0, 70.0);
+    gMaxRadiusBig  = (CGFloat)PrefDouble(@"maxRadiusBig", 46.0, 16.0, 70.0);
     // iOS 27 reference: the rim is a soft, low-contrast trace, not a bright outline; the glow is a hint
     // in the corner and the top sheen is barely there. The transparencies below keep the tile close to
     // the wallpaper so the colour behind it comes through.
@@ -571,7 +573,11 @@ static CGFloat TargetRadius(CCKind kind, CGSize size) {
     switch (kind) {
         case CCKindRound:  return half;
         case CCKindSlider: return gSliderCapsule ? half : MIN(half, gMaxRadius);
-        default:           return MIN(half, gMaxRadius);
+        default: {
+            // a 2 x 2 tile (about 142 x 142) has a radius setting of its own
+            BOOL big = size.width >= 100.0 && size.height >= 100.0 && size.width < 200.0 && fabs(size.width - size.height) < 12.0;
+            return MIN(half, big ? gMaxRadiusBig : gMaxRadius);
+        }
     }
 }
 
@@ -1375,10 +1381,22 @@ static void SyncGlassIn(UIView *root, BOOL want, CGFloat radius, BOOL dark, int 
 static const void *kPanelGlassKey = &kPanelGlassKey;
 static const void *kPanelHidKey   = &kPanelHidKey;
 
+// The card of a Wi-Fi / Bluetooth list: its own glass, narrower than the stock card and on the side of the
+// tile it opens from. The stock card (material, tile fill) is hidden while it is up.
+@interface XCMenuCardView : UIView
+@end
+@implementation XCMenuCardView
+@end
+static NSHashTable<UIView *> *gMenuCards;   // weak
+static BOOL MenuCardActiveIn(UIView *v) {
+    for (UIView *c in gMenuCards.allObjects) if (!c.hidden && c.window && [c isDescendantOfView:v]) return YES;
+    return NO;
+}
+
 static void HideInnerGlass(UIView *root, UIView *keep, BOOL hide, int depth) {
     if (depth > 5) return;
     for (UIView *s in root.subviews) {
-        if (s == keep) continue;
+        if (s == keep || [s isKindOfClass:XCMenuCardView.class]) continue;
         if ([s isKindOfClass:XCGlassView.class]) {
             if (hide && !s.hidden) { s.hidden = YES; objc_setAssociatedObject(s, kPanelHidKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
             else if (!hide && objc_getAssociatedObject(s, kPanelHidKey)) { s.hidden = NO; objc_setAssociatedObject(s, kPanelHidKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
@@ -1393,7 +1411,7 @@ static void HideInnerGlass(UIView *root, UIView *keep, BOOL hide, int depth) {
 // (the connectivity page's tiles have glass of their own), so it is not the card.
 static UIView *FindPanelCard(UIView *root, int depth) {
     for (UIView *s in root.subviews) {
-        if ([s isKindOfClass:XCGlassView.class] || s.hidden || s.alpha < 0.9) continue;   // (the faded artwork blur is no card)
+        if ([s isKindOfClass:XCGlassView.class] || [s isKindOfClass:XCMenuCardView.class] || s.hidden || s.alpha < 0.9) continue;   // (the faded artwork blur is no card)
         CGSize z = s.bounds.size;
         if (s.layer.masksToBounds && s.layer.cornerRadius >= 14.0 && z.width >= 200.0 && z.height >= 240.0 && z.width < 400.0) return s;
         if (depth < 5) { UIView *r = FindPanelCard(s, depth + 1); if (r) return r; }
@@ -1403,6 +1421,11 @@ static UIView *FindPanelCard(UIView *root, int depth) {
 
 static void SyncPanelGlass(UIView *v, CGFloat radius, BOOL dark, BOOL want) {
     XCGlassView *pg = objc_getAssociatedObject(v, kPanelGlassKey);
+    if (want && MenuCardActiveIn(v)) {   // a list card has its own glass: no panel glass, and the tile glass steps aside
+        if (pg) { [pg removeFromSuperview]; objc_setAssociatedObject(v, kPanelGlassKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+        HideInnerGlass(v, nil, YES, 0);
+        return;
+    }
     UIView *card = nil;
     BOOL fullGlass = NO;   // a glass that already covers the whole panel (the volume panel's)
     CGSize sz = v.bounds.size;
@@ -2725,8 +2748,10 @@ static void PressEvent(UIWindow *w, UIEvent *e) {
     }
 }
 
+static void MenuNoteTouch(UIWindow *w, UIEvent *e);
 static void (*orig_win_sendEvent)(UIWindow *, SEL, UIEvent *);
 static void new_win_sendEvent(UIWindow *self, SEL _cmd, UIEvent *e) {
+    if (e.type == UIEventTypeTouches) MenuNoteTouch(self, e);
     if (MotionAllowed() && e.type == UIEventTypeTouches) PressEvent(self, e);
     orig_win_sendEvent(self, _cmd, e);
 }
@@ -3095,12 +3120,88 @@ static void MenuLog(NSString *line) {
     LGWriteDiagnostic(@"ios26ccstyle-menu-style.txt", acc);
 }
 
+static const void *kMenuSrcKey  = &kMenuSrcKey;    // on the card's content view: where the tile is (window coordinates)
+static const void *kMenuCardKey = &kMenuCardKey;   // on the card's content view: its XCMenuCardView
+static const void *kMenuOpenKey = &kMenuOpenKey;   // set while the card is up
+
+static void SpringRect(CALayer *l, CGSize fs, CGPoint fp, CGSize ts, CGPoint tp, NSString *tag) {
+    CASpringAnimation *b = [CASpringAnimation animationWithKeyPath:@"bounds"];
+    b.fromValue = [NSValue valueWithCGRect:CGRectMake(0.0, 0.0, fs.width, fs.height)];
+    b.toValue   = [NSValue valueWithCGRect:CGRectMake(0.0, 0.0, ts.width, ts.height)];
+    CASpringAnimation *p = [CASpringAnimation animationWithKeyPath:@"position"];
+    p.fromValue = [NSValue valueWithCGPoint:fp];
+    p.toValue   = [NSValue valueWithCGPoint:tp];
+    for (CASpringAnimation *a in @[b, p]) {
+        a.mass = 1.0; a.damping = 30.0; a.stiffness = 300.0; a.initialVelocity = 0.0;
+        a.duration = a.settlingDuration;
+    }
+    [l addAnimation:b forKey:[@"xc.menu.b." stringByAppendingString:tag]];
+    [l addAnimation:p forKey:[@"xc.menu.p." stringByAppendingString:tag]];
+}
+
+// The card grows out of the tile it opened from: its box (and the glass and rim inside it) from the tile's
+// box to its own, the corners with it.
+static void AnimateMenuCardOpen(XCMenuCardView *card, CGRect from, CGRect to, CGFloat fromR, CGFloat toR) {
+    if (!MotionAllowed() || from.size.width < 20.0 || from.size.height < 20.0) return;
+    SpringRect(card.layer, from.size, CGPointMake(CGRectGetMidX(from), CGRectGetMidY(from)),
+               to.size, CGPointMake(CGRectGetMidX(to), CGRectGetMidY(to)), @"card");
+    CASpringAnimation *cr = Spring(@"cornerRadius", fromR, toR, 30.0, 300.0);
+    [card.layer addAnimation:cr forKey:@"xc.menu.r"];
+    int i = 0;
+    for (CALayer *sl in card.layer.sublayers) {
+        if (sl.hidden) continue;
+        SpringRect(sl, from.size, CGPointMake(from.size.width / 2.0, from.size.height / 2.0),
+                   to.size, CGPointMake(to.size.width / 2.0, to.size.height / 2.0), [NSString stringWithFormat:@"%d", i++]);
+    }
+}
+
+static void RegisterGlassView(XCGlassView *g) {
+    if (!gGlassViews) gGlassViews = [NSHashTable weakObjectsHashTable];
+    [gGlassViews addObject:g];
+    if (!gGlassObserverSet) {
+        gGlassObserverSet = YES;
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
+            GlassParametersReloaded, CFSTR("xenon.liquidglass/ParametersReloaded"),
+            NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    }
+}
+
 static void LayoutMenuContent(UIView *content) {
     if (!gEnabled || !gStyleMenus) return;
-    CGFloat W = content.bounds.size.width, H = content.bounds.size.height;
-    if (W < 250.0 || H < 250.0) return;   // a tile that uses the row class (Focus, Screen Mirroring) is not a list card
-    CGSize ws = content.window ? content.window.bounds.size : CGSizeMake(10000.0, 10000.0);
-    if (W > ws.width - 12.0 || H > ws.height * 0.85) return;   // nor is the page
+    UIView *panel = content.superview;
+    CGFloat W0 = content.bounds.size.width, H = content.bounds.size.height;
+    UIWindow *win = content.window;
+    CGSize ws = win ? win.bounds.size : CGSizeMake(10000.0, 10000.0);
+    // a list card is a card: not a tile (142 x 64) and not the page
+    BOOL isCard = W0 >= 250.0 && H >= 250.0 && W0 <= ws.width - 12.0 && H <= ws.height * 0.85;
+    XCMenuCardView *mc = objc_getAssociatedObject(content, kMenuCardKey);
+    if (!isCard) {
+        // a tile: remember where it is (the card comes out of it), and give the tile back what the card took
+        if (win && W0 > 20.0 && H > 20.0 && W0 < 250.0)
+            objc_setAssociatedObject(content, kMenuSrcKey, [NSValue valueWithCGRect:[content convertRect:content.bounds toView:nil]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (mc && !mc.hidden) mc.hidden = YES;
+        if (objc_getAssociatedObject(content, kMenuOpenKey)) {
+            objc_setAssociatedObject(content, kMenuOpenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            for (UIView *t in panel.subviews) {
+                if (![NSStringFromClass(t.class) isEqualToString:@"CCUIControlTemplateView"]) continue;
+                t.layer.opacity = 1.0;
+                t.userInteractionEnabled = YES;
+            }
+        }
+        return;
+    }
+
+    // the card: narrower than the stock one, on the side of the tile it comes out of
+    NSValue *sv = objc_getAssociatedObject(content, kMenuSrcKey);
+    CGRect src = sv ? sv.CGRectValue : CGRectNull;
+    CGFloat cardW = MIN(W0, floor(ws.width * 0.645 + 0.5));
+    BOOL right = CGRectIsNull(src) ? YES : CGRectGetMidX(src) > ws.width * 0.5;
+    CGFloat pwX = (ws.width - W0) * 0.5, pwY = (ws.height - H) * 0.5;   // the stock card is centred in the window
+    CGFloat x0 = CGRectIsNull(src) ? W0 - cardW
+                                   : (right ? CGRectGetMaxX(src) + 3.0 - pwX - cardW : CGRectGetMinX(src) - 3.0 - pwX);
+    x0 = MAX(0.0, MIN(W0 - cardW, floor(x0)));
+    CGFloat W = cardW;
+
     UIView *list = nil, *footer = nil;
     NSMutableArray<UIView *> *thin = [NSMutableArray array];
     for (UIView *s in content.subviews) {
@@ -3116,30 +3217,97 @@ static void LayoutMenuContent(UIView *content) {
         BOOL header = t.frame.origin.y < H * 0.5;
         if (header) { t.hidden = YES; continue; }
         t.hidden = NO;
-        t.frame = CGRectMake(0, footerY - 0.5, W, t.bounds.size.height);
+        CGRect tf = CGRectMake(x0, footerY - 0.5, W, t.bounds.size.height);
+        if (!CGRectEqualToRect(t.frame, tf)) t.frame = tf;
     }
-    if (footer && !CGRectEqualToRect(footer.frame, CGRectMake(0, footerY, W, footerH))) footer.frame = CGRectMake(0, footerY, W, footerH);
+    if (footer && !CGRectEqualToRect(footer.frame, CGRectMake(x0, footerY, W, footerH))) footer.frame = CGRectMake(x0, footerY, W, footerH);
     if (list) {
-        CGRect lf = CGRectMake(0, top, W, MAX(0.0, footerY - 0.5 - top));
+        CGRect lf = CGRectMake(x0, top, W, MAX(0.0, footerY - 0.5 - top));
         if (!CGRectEqualToRect(list.frame, lf)) list.frame = lf;
         for (UIView *c in list.subviews) {
-            if ([c isKindOfClass:UIScrollView.class]) { if (!CGRectEqualToRect(c.frame, list.bounds)) c.frame = list.bounds; continue; }
+            if ([c isKindOfClass:UIScrollView.class]) {
+                if (!CGRectEqualToRect(c.frame, list.bounds)) c.frame = list.bounds;
+                UIScrollView *sc = (UIScrollView *)c;
+                for (UIView *st in sc.subviews) {
+                    if (![st isKindOfClass:UIStackView.class] || fabs(st.frame.size.width - W) < 0.5) continue;
+                    CGRect f = st.frame; f.size.width = W; st.frame = f;
+                }
+                if (fabs(sc.contentSize.width - W) > 0.5) sc.contentSize = CGSizeMake(W, sc.contentSize.height);
+                continue;
+            }
             // the dark square under the rows (plus-darker, no corners): a well for the stock layout, a box on glass
             if (c.layer.compositingFilter || c.bounds.size.height > 60.0) c.hidden = YES;
         }
     }
-    // the card itself: glass, like the tiles
-    UIView *panel = content.superview;
-    // the module icon sits in the card's template view (top, over the first row); the reference has none
-    for (UIView *t in panel.subviews) {
-        if (![NSStringFromClass(t.class) isEqualToString:@"CCUIControlTemplateView"]) continue;
-        for (UIView *g in t.subviews) {
-            BOOL full = g.bounds.size.width >= W - 1.0 && g.bounds.size.height >= H - 1.0;
-            if (!full && !g.hidden) g.alpha = 0.0;
+
+    // the card's own glass, under the content
+    const CGFloat r = 28.0;
+    CGRect cr = CGRectMake(x0, 0.0, W, H);
+    BOOL dark = IsDarkUI(panel);
+    if (gGlass > 0.001) {
+        if (!mc) {
+            mc = [[XCMenuCardView alloc] initWithFrame:cr];
+            mc.userInteractionEnabled = NO;
+            mc.layer.masksToBounds = YES;
+            XCGlassView *g = [[XCGlassView alloc] initWithFrame:mc.bounds];
+            [mc addSubview:g];
+            RegisterGlassView(g);
+            if (!gMenuCards) gMenuCards = [NSHashTable weakObjectsHashTable];
+            [gMenuCards addObject:mc];
+            objc_setAssociatedObject(content, kMenuCardKey, mc, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (mc.hidden) mc.hidden = NO;
+        NSArray *sib = panel.subviews;
+        if (mc.superview != panel || [sib indexOfObject:mc] > [sib indexOfObject:content]) [panel insertSubview:mc belowSubview:content];
+        if (!CGRectEqualToRect(mc.frame, cr)) mc.frame = cr;
+        mc.layer.cornerCurve = kCACornerCurveContinuous;
+        mc.layer.cornerRadius = r;
+        XCGlassView *g = nil;
+        for (UIView *s in mc.subviews) if ([s isKindOfClass:XCGlassView.class]) g = (XCGlassView *)s;
+        if (g) {
+            if (!CGRectEqualToRect(g.frame, mc.bounds)) g.frame = mc.bounds;
+            g.layer.cornerCurve = kCACornerCurveContinuous;
+            g.layer.cornerRadius = r;
+            g.layer.masksToBounds = YES;
+            g.glassRadius = r;
+            g.glassDark = dark;
+            g.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.01 + 0.05 * gGlass];
+            [g attachFilter];
+        }
+        ApplyDecor(mc, mc.bounds, r);
+        HideInnerGlass(panel, nil, YES, 0);
+        // the stock card: its material and the tile's fill, glyph and rim stay out of sight while the list is up
+        for (UIView *t in panel.subviews) {
+            if (t == mc || t == content) continue;
+            if (IsExactMaterial(t)) { if (!t.hidden) t.hidden = YES; continue; }
+            if (![NSStringFromClass(t.class) isEqualToString:@"CCUIControlTemplateView"]) continue;
+            t.layer.opacity = 0.0;
+            t.userInteractionEnabled = NO;
+        }
+        if (!objc_getAssociatedObject(content, kMenuOpenKey)) {
+            objc_setAssociatedObject(content, kMenuOpenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (!CGRectIsNull(src))
+                AnimateMenuCardOpen(mc, CGRectMake(src.origin.x - pwX, src.origin.y - pwY, src.size.width, src.size.height), cr,
+                                    MIN(src.size.height / 2.0, 32.0), r);
         }
     }
-    if (panel && gGlass > 0.001) SyncGlassIn(panel, YES, panel.subviews.count ? MAX(20.0, MIN(40.0, [panel.subviews.firstObject layer].cornerRadius ?: 34.0)) : 34.0,
-                                             IsDarkUI(panel), 0);
+}
+
+// The list opens from the tile that is touched: where that tile is, at the moment of the touch, is where
+// the card comes out of. (The card's content view sits next to the tile's fill in one panel.)
+static void MenuNoteTouch(UIWindow *w, UIEvent *e) {
+    if (!gMenuContentClass) return;
+    for (UITouch *t in e.allTouches) {
+        if (t.phase != UITouchPhaseBegan) continue;
+        int depth = 0;
+        for (UIView *a = t.view; a && depth < 10; a = a.superview, depth++) {
+            for (UIView *s in a.subviews) {
+                if (object_getClass(s) != gMenuContentClass || s.bounds.size.width >= 250.0 || s.bounds.size.width < 20.0) continue;
+                objc_setAssociatedObject(s, kMenuSrcKey, [NSValue valueWithCGRect:[s convertRect:s.bounds toView:nil]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                return;
+            }
+        }
+    }
 }
 
 static void menuContentLayout(UIView *self, SEL _cmd) {
@@ -3191,13 +3359,14 @@ static void StyleMenuItem(UIView *item, BOOL entering) {
         c = p;
         if (!p.superview || [p isKindOfClass:UIWindow.class]) break;
     }
-    // a list card is a card: not a tile (142 x 64) and not the page (the full width of the window, which the
-    // audit showed hiding the page itself)
+    // a tile (142 x 64) keeps its rows hidden and unstyled, the page (the full width of the window, which the
+    // audit showed hidden by the list code) is no card at all
     if (content) {
         CGSize cs = content.bounds.size, ws = item.window.bounds.size;
-        if (cs.width < 250.0 || cs.height < 250.0 || cs.width > ws.width - 12.0 || cs.height > ws.height * 0.85) return;
+        if (cs.width > ws.width - 12.0 || cs.height > ws.height * 0.85) return;
+        AdoptMenuContent(content);
+        if (cs.width < 250.0 || cs.height < 250.0) return;
     }
-    if (content) AdoptMenuContent(content);
     static int traced;
     if (gDebugDump && traced < 6) {
         traced++;
