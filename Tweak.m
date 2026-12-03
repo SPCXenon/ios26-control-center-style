@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.37
+// IOS26CCStyle 0.4.38
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.37"
+#define XC_VERSION "0.4.38"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -667,6 +667,33 @@ static void StrokeEnds(CGContextRef c, CGSize size, CGFloat radius, CGFloat inse
     CGContextRestoreGState(c);
 }
 
+// A stroked ring whose strength follows the diagonal from the top left to the bottom right: c0 at the
+// top-left corner, c1 and c2 in between, c3 at the bottom-right corner, each reached `fade` points along
+// the outline from its corner. Light from the top left: those two corners shine, the other two do not.
+static void StrokeDiag(CGContextRef c, CGSize size, CGFloat radius, CGFloat inset, CGFloat width,
+                       UIColor *c0, UIColor *c1, UIColor *c2, UIColor *c3, CGFloat fade) {
+    CGRect r = CGRectInset(CGRectMake(0, 0, size.width, size.height), inset + width / 2.0, inset + width / 2.0);
+    if (r.size.width <= 0 || r.size.height <= 0) return;
+    UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:r
+                                                 cornerRadius:MAX(0.0, radius - inset - width / 2.0)];
+    CGContextSaveGState(c);
+    CGContextAddPath(c, p.CGPath);
+    CGContextSetLineWidth(c, width);
+    CGContextReplacePathWithStrokedPath(c);
+    CGContextClip(c);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    NSArray *cols = @[(__bridge id)c0.CGColor, (__bridge id)c1.CGColor,
+                      (__bridge id)c2.CGColor, (__bridge id)c3.CGColor];
+    CGFloat f = MAX(0.02, MIN(0.24, fade / (2.0 * size.width)));
+    const CGFloat loc[4] = { 0.0, f, 1.0 - f, 1.0 };
+    CGGradientRef g = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)cols, loc);
+    CGContextDrawLinearGradient(c, g, CGPointZero, CGPointMake(size.width, size.height),
+                                kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
+    CGGradientRelease(g);
+    CGColorSpaceRelease(cs);
+    CGContextRestoreGState(c);
+}
+
 static NSCache<NSString *, UIImage *> *gEdgeCache;
 static NSUInteger gEdgeCacheGen;
 
@@ -710,8 +737,15 @@ static UIImage *EdgeImage(CGFloat cap, CGFloat radius, BOOL dark, CGFloat scale)
             }
         }
         if (gRim > 0.001) {
-            StrokeEnds(c, size, radius, rimInset, gRimWidth,
-                       RimUID(0.95 * pk * rimE, -1), RimUI(0.24 * pk * rimE), RimUI(0.24 * pk * rimE), RimUID(0.95 * pk * rimE, 1), NO, specFade);
+            // metal: the light comes from the top left, so the top-left and the bottom-right corner shine and
+            // the highlight dies away along the sides, as far as "Specular length" says; a soft bloom behind
+            // the hot corners and a dark companion line just inside the highlight give it its edge
+            CGFloat hi = 0.95 * pk * rimE, lo = 0.20 * pk * rimE;
+            StrokeDiag(c, size, radius, rimInset + gRimWidth * 0.6, 2.8, RimUI(0.26 * pk * rimE), RimUI(0.0), RimUI(0.0), RimUI(0.18 * pk * rimE), specFade);
+            StrokeDiag(c, size, radius, rimInset + gRimWidth + 0.3, 0.8, [UIColor colorWithWhite:0.0 alpha:MIN(0.32, 0.30 * rimE)],
+                       [UIColor colorWithWhite:0.0 alpha:0.0], [UIColor colorWithWhite:0.0 alpha:0.0],
+                       [UIColor colorWithWhite:0.0 alpha:MIN(0.24, 0.22 * rimE)], specFade * 0.85);
+            StrokeDiag(c, size, radius, rimInset, gRimWidth, RimUID(hi, -1), RimUI(lo), RimUI(lo), RimUID(hi * 0.8, 1), specFade);
             // chromatic dispersion: a cool and a warm fringe on the inside of the highlight, as wide as the
             // slider says; none at 0
             if (gDisp > 0.01) {
@@ -3139,7 +3173,7 @@ static void SnapshotPageAlphas(UIView *root, int depth, int *budget) {
     for (UIView *s in root.subviews) {
         if ((*budget)-- <= 0) return;
         if (s.hidden) continue;
-        if (s.alpha >= 0.99) [gPageAlphas setObject:@(s.alpha) forKey:s];
+        if (s.alpha >= 0.99 && s.layer.opacity >= 0.99) [gPageAlphas setObject:@(s.alpha) forKey:s];
         SnapshotPageAlphas(s, depth + 1, budget);
     }
 }
@@ -3147,13 +3181,17 @@ static void SnapshotPageAlphas(UIView *root, int depth, int *budget) {
 static void RestorePageAlphas(UIView *panel) {
     if (!gPageAlphas) return;
     for (UIView *s in gPageAlphas.keyEnumerator.allObjects) {
-        if (!s.window || s.alpha >= 0.99) continue;
+        if (!s.window) continue;
+        CALayer *pl = s.layer.presentationLayer;
+        BOOL faded = s.alpha < 0.99 || s.layer.opacity < 0.99 || (pl && pl.opacity < 0.99);
+        if (!faded) continue;
         if ([s isKindOfClass:XCGlassView.class] || [s isKindOfClass:XCMenuCardView.class]) continue;
         if ([s isDescendantOfView:panel] || [panel isDescendantOfView:s]) continue;
         NSString *n = NSStringFromClass(s.class);
         if ([n containsString:@"Material"] || [n containsString:@"Backdrop"]) continue;
         for (NSString *k in s.layer.animationKeys) if ([k hasPrefix:@"opacity"]) [s.layer removeAnimationForKey:k];
         s.alpha = [gPageAlphas objectForKey:s].doubleValue;
+        s.layer.opacity = 1.0;
     }
 }
 
@@ -3339,7 +3377,6 @@ static void LayoutMenuContent(UIView *content) {
                     UIStackView *stack = (UIStackView *)st;
                     rowCount = (NSInteger)stack.arrangedSubviews.count;
                     if (rowCount) rowH = stack.arrangedSubviews.firstObject.bounds.size.height > 20.0 ? stack.arrangedSubviews.firstObject.bounds.size.height : rowH;
-                    if (fabs(stack.spacing - 6.0) > 0.1) stack.spacing = 6.0;
                     if (fabs(st.frame.size.width - W) < 0.5) continue;
                     CGRect f = st.frame; f.size.width = W; st.frame = f;
                 }
@@ -3353,7 +3390,7 @@ static void LayoutMenuContent(UIView *content) {
 
     // the height the list needs: the card follows it, up to what fits under the header
     if (rowCount >= 0) {
-        CGFloat rows = rowCount > 0 ? rowCount * rowH + (rowCount - 1) * 6.0 : 2.0 * rowH + 6.0;
+        CGFloat rows = rowCount > 0 ? rowCount * rowH : 2.0 * rowH;
         CGFloat wantH = top + rows + 8.0 + (footer ? footerH + bottomPad : bottomPad);
         wantH = MAX(190.0, MIN(MIN(504.0, ws.height * 0.62), ceil(wantH)));
         UIViewController *vc = MenuController(content);
@@ -3498,6 +3535,21 @@ static void StyleMenuItem(UIView *item, BOOL entering) {
         if (p.superview) for (UIView *s in p.superview.subviews) if (IsExactMaterial(s)) { content = p; break; }
         c = p;
         if (!p.superview || [p isKindOfClass:UIWindow.class]) break;
+    }
+    if (!content) {   // no material next to it: the nearest ancestor that is the size of a card
+        for (UIView *a = item.superview; a && ![a isKindOfClass:UIWindow.class]; a = a.superview) {
+            CGSize z = a.bounds.size, wz = item.window.bounds.size;
+            if (z.width >= 250.0 && z.height >= 250.0 && z.width <= wz.width - 12.0 && z.height <= wz.height * 0.85 &&
+                (a.superview == nil || a.superview.bounds.size.width >= z.width)) { content = a; break; }
+        }
+        static int missing;
+        if (missing++ < 4) {
+            NSMutableString *chain = [NSMutableString string];
+            int n = 0;
+            for (UIView *a = item; a && n < 10; a = a.superview, n++)
+                [chain appendFormat:@" < %@ %@", NSStringFromClass(object_getClass(a)), NSStringFromCGRect(a.frame)];
+            MenuLog([NSString stringWithFormat:@"no card found for row, fallback=%@ chain:%@\n", content ? @"yes" : @"no", chain]);
+        }
     }
     // a tile (142 x 64) keeps its rows hidden and unstyled, the page (the full width of the window, which the
     // audit showed hidden by the list code) is no card at all
