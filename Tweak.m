@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.40
+// IOS26CCStyle 0.4.41
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.40"
+#define XC_VERSION "0.4.41"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -823,7 +823,9 @@ static BOOL SameShapeAncestorDecorated(UIView *v, CGRect b) {
 
 // A slider, or a tile that carries a glass of its own, draws its own rim whatever sits above it.
 static BOOL OwnsItsLook(UIView *v);
+static BOOL MenuCardActiveIn(UIView *v);
 static void ApplyDecor(UIView *v, CGRect b, CGFloat radius) {
+    if (![NSStringFromClass(v.class) isEqualToString:@"XCMenuCardView"] && MenuCardActiveIn(v)) { HideDecor(v); return; }   // the stock card's outline: the list card has its own
     if (!OwnsItsLook(v) && SameShapeAncestorDecorated(v, b)) { HideDecor(v); return; }
     BOOL dark = IsDarkUI(v);
     CGFloat shortSide = MIN(b.size.width, b.size.height);
@@ -3379,19 +3381,29 @@ static void LayoutMenuContent(UIView *content) {
     CGFloat rowH = 44.0;
     NSMutableArray<UIView *> *thin = [NSMutableArray array];
     for (UIView *s in content.subviews) {
-        if ([s isKindOfClass:UILabel.class]) { s.hidden = YES; continue; }                     // header title and status line
-        if ([s isKindOfClass:UIActivityIndicatorView.class]) continue;
         if (s.bounds.size.height < 1.5 && !s.subviews.count) { [thin addObject:s]; continue; } // separators
-        if ([NSStringFromClass(s.class) isEqualToString:@"CCUIMenuModuleItemView"]) { footer = s; continue; }
-        if (s.bounds.size.height > 60.0) {
-            BOOL scrolls = NO;
-            for (UIView *c in s.subviews) if ([c isKindOfClass:UIScrollView.class]) { scrolls = YES; break; }
-            // the list holds the scroll view; any other tall view is a header (title, status, the glyph in its circle)
-            if (scrolls || !list) { if (scrolls && list && list != s) list.hidden = YES; list = s; }
-            else s.hidden = YES;
+        if ([NSStringFromClass(s.class) isEqualToString:@"CCUIMenuModuleItemView"]) {         // the footer is the lowest row
+            if (!footer || s.frame.origin.y > footer.frame.origin.y) footer = s;
         }
     }
-    if (list && list.hidden) list.hidden = NO;
+    // the list is whatever holds the scroll view, however deep: the scroll view and every holder on the way fill
+    // the space, everything else in the stock card (title, status line, glyph in its circle, the dark well) goes
+    UIScrollView *sc = nil;
+    {
+        NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:content];
+        for (int d = 0; d < 5 && !sc && q.count; d++) {
+            NSMutableArray<UIView *> *nx = [NSMutableArray array];
+            for (UIView *n in q) for (UIView *c in n.subviews) {
+                if (c == footer) continue;
+                if ([c isKindOfClass:UIScrollView.class]) { sc = (UIScrollView *)c; break; }
+                [nx addObject:c];
+            }
+            q = nx;
+        }
+    }
+    NSMutableArray<UIView *> *chain = [NSMutableArray array];   // scroll view up to (not including) the content
+    for (UIView *v = sc; v && v != content; v = v.superview) [chain addObject:v];
+    list = chain.count ? chain.lastObject : nil;
     const CGFloat top = 12.0, footerH = 48.0, bottomPad = 6.0;
     CGFloat footerY = footer ? H - footerH - bottomPad : H - bottomPad;
     for (UIView *t in thin) {
@@ -3403,26 +3415,48 @@ static void LayoutMenuContent(UIView *content) {
     }
     if (footer && !CGRectEqualToRect(footer.frame, CGRectMake(x0, footerY, W, footerH))) footer.frame = CGRectMake(x0, footerY, W, footerH);
     if (list) {
+        if (list.hidden) list.hidden = NO;
         CGRect lf = CGRectMake(x0, top, W, MAX(0.0, footerY - 0.5 - top));
         if (!CGRectEqualToRect(list.frame, lf)) list.frame = lf;
-        for (UIView *c in list.subviews) {
-            if ([c isKindOfClass:UIScrollView.class]) {
-                if (!CGRectEqualToRect(c.frame, list.bounds)) c.frame = list.bounds;
-                UIScrollView *sc = (UIScrollView *)c;
-                for (UIView *st in sc.subviews) {
-                    if (![st isKindOfClass:UIStackView.class]) continue;
-                    UIStackView *stack = (UIStackView *)st;
-                    rowCount = (NSInteger)stack.arrangedSubviews.count;
-                    if (rowCount) rowH = stack.arrangedSubviews.firstObject.bounds.size.height > 20.0 ? stack.arrangedSubviews.firstObject.bounds.size.height : rowH;
-                    if (fabs(st.frame.size.width - W) < 0.5) continue;
-                    CGRect f = st.frame; f.size.width = W; st.frame = f;
-                }
-                if (fabs(sc.contentSize.width - W) > 0.5) sc.contentSize = CGSizeMake(W, sc.contentSize.height);
-                continue;
-            }
-            // the dark square under the rows (plus-darker, no corners): a well for the stock layout, a box on glass
-            if (c.layer.compositingFilter || c.bounds.size.height > 60.0) c.hidden = YES;
+        for (NSInteger i = (NSInteger)chain.count - 2; i >= 0; i--) {   // every holder below the list fills its parent
+            UIView *v = chain[(NSUInteger)i];
+            if (v.hidden) v.hidden = NO;
+            if (!CGRectEqualToRect(v.frame, v.superview.bounds)) v.frame = v.superview.bounds;
         }
+        for (UIView *st in sc.subviews) {
+            if (![st isKindOfClass:UIStackView.class]) continue;
+            UIStackView *stack = (UIStackView *)st;
+            rowCount = (NSInteger)stack.arrangedSubviews.count;
+            if (rowCount) rowH = stack.arrangedSubviews.firstObject.bounds.size.height > 20.0 ? stack.arrangedSubviews.firstObject.bounds.size.height : rowH;
+            if (fabs(st.frame.size.width - W) < 0.5) continue;
+            CGRect f = st.frame; f.size.width = W; st.frame = f;
+        }
+        if (fabs(sc.contentSize.width - W) > 0.5) sc.contentSize = CGSizeMake(W, sc.contentSize.height);
+    }
+    // everything else on the way down is stock chrome
+    {
+        NSMutableArray<UIView *> *holders = [NSMutableArray arrayWithObject:content];
+        for (UIView *v in chain) if (v != sc) [holders addObject:v];
+        for (UIView *h in holders) for (UIView *s in h.subviews) {
+            if ([chain containsObject:s] || s == footer || [thin containsObject:s] || [s isKindOfClass:UIActivityIndicatorView.class]) continue;
+            if (!s.hidden) s.hidden = YES;
+        }
+    }
+    static int dumped;
+    if (dumped < 3 && W0 > 300.0) {
+        dumped++;
+        NSMutableString *d = [NSMutableString stringWithFormat:@"card content %@ list=%@ sc=%d footer=%@\n", NSStringFromCGSize(content.bounds.size),
+                              list ? NSStringFromClass(list.class) : @"-", sc != nil, footer ? @"yes" : @"no"];
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:content];
+        NSMutableArray *depths = [NSMutableArray arrayWithObject:@0];
+        int n = 0;
+        while (stack.count && n++ < 40) {
+            UIView *v = stack.firstObject; int dp = [depths.firstObject intValue];
+            [stack removeObjectAtIndex:0]; [depths removeObjectAtIndex:0];
+            [d appendFormat:@"%*s%@ %@ h=%d\n", dp * 2, "", NSStringFromClass(object_getClass(v)), NSStringFromCGRect(v.frame), v.hidden];
+            if (dp < 3) for (UIView *c in v.subviews) { [stack addObject:c]; [depths addObject:@(dp + 1)]; }
+        }
+        MenuLog(d);
     }
 
     // the height the list needs: the card follows it, up to what fits under the header
