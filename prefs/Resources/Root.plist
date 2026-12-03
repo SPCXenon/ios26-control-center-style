@@ -338,6 +338,34 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
+			<string>How far the bright highlight runs from the corners along the sides of a module. Low keeps it in the corners, high takes it most of the way around.</string>
+			<key>label</key>
+			<string>Specular length</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.xenon.ios26ccstyle/reload</string>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>default</key>
+			<real>0.4</real>
+			<key>defaults</key>
+			<string>com.xenon.ios26ccstyle</string>
+			<key>isSegmented</key>
+			<false/>
+			<key>key</key>
+			<string>specularLength</string>
+			<key>max</key>
+			<real>1.0</real>
+			<key>min</key>
+			<real>0.0</real>
+			<key>showValue</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
 			<string>Colour fringe on the glass edge: the rim and the refracted backdrop. 0 is neutral.</string>
 			<key>label</key>
 			<string>Chromatic dispersion</string>

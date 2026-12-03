@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.36
+// IOS26CCStyle 0.4.37
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.36"
+#define XC_VERSION "0.4.37"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -38,6 +38,7 @@ static BOOL    gStyleModules, gStyleButtons, gStyleSliders, gStyleMenus;
 static CGFloat gMaxRadius;     // corner radius cap for modules (pt)
 static CGFloat gMaxRadiusBig;  // the same for the big square tiles (2 x 2)
 static CGFloat gRim, gRimWidth;// rim light intensity 0…1, stroke width pt
+static CGFloat gSpecLen;       // how far the specular highlight runs around the outline 0…1
 static CGFloat gSheen, gTint;  // top sheen alpha, extra fill tint alpha
 // iOS 27-style master slider: 0 = ultra clear … 1 = fully tinted (default 0.5)
 static CGFloat gGlass;         // raw slider value
@@ -154,6 +155,7 @@ static void LoadPrefs(void) {
     // the wallpaper so the colour behind it comes through.
     gRim           = (CGFloat)PrefDouble(@"rimIntensity", 0.45, 0.0, 1.0);
     gRimWidth      = (CGFloat)PrefDouble(@"rimWidth", 0.7, 0.3, 2.5);
+    gSpecLen       = (CGFloat)PrefDouble(@"specularLength", 0.4, 0.0, 1.0);
     gSheen         = (CGFloat)PrefDouble(@"sheen", 0.035, 0.0, 0.2);
     gTint          = (CGFloat)PrefDouble(@"fillTint", 0.0, 0.0, 0.3);
     gInner         = (CGFloat)PrefDouble(@"innerRim", 0.15, 0.0, 1.0);
@@ -641,7 +643,7 @@ static BOOL IsDarkUI(UIView *v) {
 // reached after `f` of the way. Vertical: strong along the top and bottom edges, weak down the sides (the
 // reference's specular). Horizontal: the other way round (its dark outline sits on the sides).
 static void StrokeEnds(CGContextRef c, CGSize size, CGFloat radius, CGFloat inset, CGFloat width,
-                       UIColor *c0, UIColor *c1, UIColor *c2, UIColor *c3, BOOL horizontal) {
+                       UIColor *c0, UIColor *c1, UIColor *c2, UIColor *c3, BOOL horizontal, CGFloat fade) {
     CGRect r = CGRectInset(CGRectMake(0, 0, size.width, size.height), inset + width / 2.0, inset + width / 2.0);
     if (r.size.width <= 0 || r.size.height <= 0) return;
     UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:r
@@ -655,7 +657,7 @@ static void StrokeEnds(CGContextRef c, CGSize size, CGFloat radius, CGFloat inse
     NSArray *cols = @[(__bridge id)c0.CGColor, (__bridge id)c1.CGColor,
                       (__bridge id)c2.CGColor, (__bridge id)c3.CGColor];
     CGFloat span = horizontal ? size.width : size.height;
-    CGFloat f = MAX(0.05, MIN(0.45, radius / span));
+    CGFloat f = MAX(0.05, MIN(0.49, fade / span));
     const CGFloat loc[4] = { 0.0, f, 1.0 - f, 1.0 };
     CGGradientRef g = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)cols, loc);
     CGPoint e = horizontal ? CGPointMake(size.width, 0) : CGPointMake(0, size.height);
@@ -679,8 +681,10 @@ static UIImage *EdgeImage(CGFloat cap, CGFloat radius, BOOL dark, CGFloat scale)
     CGFloat S = 2.0 * cap + 2.0;
     CGSize size = CGSizeMake(S, S);
     CGFloat rs   = gReflect * 2.0;
-    CGFloat rimE = MIN(1.0, gRim * gRimMul) * (contrast ? 1.35 : 1.0);
+    // the refracted edge is bright and busy: the highlight over it needs a little more to stay readable
+    CGFloat rimE = MIN(1.0, gRim * gRimMul) * (contrast ? 1.35 : 1.0) * (gRefract ? 1.25 : 1.0);
     CGFloat pk   = MIN(1.0, 0.6 + 0.4 * rs);
+    CGFloat specFade = MIN(cap, radius * (0.4 + 1.6 * gSpecLen));   // how far the highlight runs down the sides
     BOOL wantOutline = gEdgeDark > 0.001;
     CGFloat olW = 0.5;                                   // the dark outline: the outermost half point
     CGFloat rimInset = wantOutline ? olW : 0.0;
@@ -702,12 +706,12 @@ static UIImage *EdgeImage(CGFloat cap, CGFloat radius, BOOL dark, CGFloat scale)
             const CGFloat ga[4] = { 0.040, 0.024, 0.020, 0.026 };
             for (int i = 0; i < 4; i++) {
                 CGFloat a = ga[i] * gInner / 0.15 * (contrast ? 1.35 : 1.0);
-                StrokeEnds(c, size, radius, rimInset, gw[i], RimUI(a), RimUI(a * 0.12), RimUI(a * 0.12), RimUI(a), NO);
+                StrokeEnds(c, size, radius, rimInset, gw[i], RimUI(a), RimUI(a * 0.12), RimUI(a * 0.12), RimUI(a), NO, radius);
             }
         }
         if (gRim > 0.001) {
             StrokeEnds(c, size, radius, rimInset, gRimWidth,
-                       RimUID(0.95 * pk * rimE, -1), RimUI(0.24 * pk * rimE), RimUI(0.24 * pk * rimE), RimUID(0.95 * pk * rimE, 1), NO);
+                       RimUID(0.95 * pk * rimE, -1), RimUI(0.24 * pk * rimE), RimUI(0.24 * pk * rimE), RimUID(0.95 * pk * rimE, 1), NO, specFade);
             // chromatic dispersion: a cool and a warm fringe on the inside of the highlight, as wide as the
             // slider says; none at 0
             if (gDisp > 0.01) {
@@ -716,10 +720,10 @@ static UIImage *EdgeImage(CGFloat cap, CGFloat radius, BOOL dark, CGFloat scale)
                 UIColor *warm = [UIColor colorWithRed:1.00 green:0.62 blue:0.52 alpha:da];
                 UIColor *cool = [UIColor colorWithRed:0.45 green:0.72 blue:1.00 alpha:da];
                 UIColor *w0 = [warm colorWithAlphaComponent:0], *c0 = [cool colorWithAlphaComponent:0];
-                StrokeEnds(c, size, radius, rimInset + gRimWidth * 0.8, dw, cool, c0, c0, warm, NO);
+                StrokeEnds(c, size, radius, rimInset + gRimWidth * 0.8, dw, cool, c0, c0, warm, NO, specFade);
                 StrokeEnds(c, size, radius, rimInset + gRimWidth * 0.8, dw * 0.7,
                            [UIColor colorWithRed:0.75 green:0.60 blue:1.00 alpha:da * 0.7], w0, w0,
-                           [UIColor colorWithRed:0.45 green:0.90 blue:0.75 alpha:da * 0.7], YES);
+                           [UIColor colorWithRed:0.45 green:0.90 blue:0.75 alpha:da * 0.7], YES, radius);
             }
         }
         if (wantOutline) {
@@ -727,7 +731,7 @@ static UIImage *EdgeImage(CGFloat cap, CGFloat radius, BOOL dark, CGFloat scale)
             CGFloat tb = so * 0.2;                                              // top and bottom
             StrokeEnds(c, size, radius, 0.0, olW,
                        [UIColor colorWithWhite:0.0 alpha:so], [UIColor colorWithWhite:0.0 alpha:tb],
-                       [UIColor colorWithWhite:0.0 alpha:tb], [UIColor colorWithWhite:0.0 alpha:so], YES);
+                       [UIColor colorWithWhite:0.0 alpha:tb], [UIColor colorWithWhite:0.0 alpha:so], YES, radius);
         }
     }];
     [gEdgeCache setObject:img forKey:key];
@@ -776,7 +780,8 @@ static void ApplyDecor(UIView *v, CGRect b, CGFloat radius) {
     BOOL contrast = IncreaseContrastOn();
     if (contrast) wantEdges = YES;
 
-    CGFloat cap = MAX(1.0, MIN(ceil(radius) + 2.0, floor(shortSide / 2.0)));
+    CGFloat specRun = radius * (0.4 + 1.6 * gSpecLen);   // the highlight needs room in the corner pieces to run down the side
+    CGFloat cap = MAX(1.0, MIN(ceil(MAX(radius, specRun)) + 2.0, floor(shortSide / 2.0)));
     CGFloat scale = v.window.screen.scale > 0 ? v.window.screen.scale : UIScreen.mainScreen.scale;
 
     CALayer *edges = objc_getAssociatedObject(v, kEdgesKey);
@@ -3124,6 +3129,105 @@ static const void *kMenuSrcKey  = &kMenuSrcKey;    // on the card's content view
 static const void *kMenuCardKey = &kMenuCardKey;   // on the card's content view: its XCMenuCardView
 static const void *kMenuOpenKey = &kMenuOpenKey;   // set while the card is up
 
+// While a list is up the rest of Control Center stays where it was (the reference keeps the tiles, the header
+// and the side buttons behind the card); the stock expansion fades them out. What was fully visible when the
+// tile was touched is put back whenever it has been faded since.
+static NSMapTable<UIView *, NSNumber *> *gPageAlphas;   // weak keys
+
+static void SnapshotPageAlphas(UIView *root, int depth, int *budget) {
+    if (depth > 10 || *budget <= 0) return;
+    for (UIView *s in root.subviews) {
+        if ((*budget)-- <= 0) return;
+        if (s.hidden) continue;
+        if (s.alpha >= 0.99) [gPageAlphas setObject:@(s.alpha) forKey:s];
+        SnapshotPageAlphas(s, depth + 1, budget);
+    }
+}
+
+static void RestorePageAlphas(UIView *panel) {
+    if (!gPageAlphas) return;
+    for (UIView *s in gPageAlphas.keyEnumerator.allObjects) {
+        if (!s.window || s.alpha >= 0.99) continue;
+        if ([s isKindOfClass:XCGlassView.class] || [s isKindOfClass:XCMenuCardView.class]) continue;
+        if ([s isDescendantOfView:panel] || [panel isDescendantOfView:s]) continue;
+        NSString *n = NSStringFromClass(s.class);
+        if ([n containsString:@"Material"] || [n containsString:@"Backdrop"]) continue;
+        for (NSString *k in s.layer.animationKeys) if ([k hasPrefix:@"opacity"]) [s.layer removeAnimationForKey:k];
+        s.alpha = [gPageAlphas objectForKey:s].doubleValue;
+    }
+}
+
+// The card's height follows the list: the stock card is one fixed size, the list inside it scrolls. The
+// controller that owns the card is told the height the list needs (rows, the footer, a little air), and it
+// hands that on to Control Center, which resizes the card with its own animation, so a device that turns up
+// while the card is open makes room for itself.
+static const void *kMenuWantHKey = &kMenuWantHKey;
+
+static CGFloat MenuWantHeight(id vc) {
+    NSNumber *n = objc_getAssociatedObject(vc, kMenuWantHKey);
+    return n ? (CGFloat)n.doubleValue : 0.0;
+}
+
+static void xcvc_setPCS(UIViewController *self, SEL _cmd, CGSize sz) {
+    Class sup = class_getSuperclass(object_getClass(self));
+    CGFloat want = MenuWantHeight(self);
+    if (want > 0.0 && sz.height > 100.0) sz.height = want;
+    ((void (*)(id, SEL, CGSize))class_getMethodImplementation(sup, _cmd))(self, _cmd, sz);
+}
+
+static CGFloat xcvc_expandedH(UIViewController *self, SEL _cmd) {
+    Class sup = class_getSuperclass(object_getClass(self));
+    CGFloat h = ((CGFloat (*)(id, SEL))class_getMethodImplementation(sup, _cmd))(self, _cmd);
+    CGFloat want = MenuWantHeight(self);
+    return want > 0.0 ? want : h;
+}
+
+static UIViewController *MenuController(UIView *content) {
+    for (UIResponder *r = content.nextResponder; r; r = r.nextResponder)
+        if ([r isKindOfClass:UIViewController.class]) return (UIViewController *)r;
+    return nil;
+}
+
+static void LogMenuController(UIViewController *vc) {
+    static NSMutableSet<NSString *> *seen;
+    if (!seen) seen = [NSMutableSet set];
+    NSString *cn = NSStringFromClass([vc class]);
+    if ([seen containsObject:cn] || seen.count > 4) return;
+    [seen addObject:cn];
+    NSMutableString *x = [NSMutableString stringWithFormat:@"controller %@ view=%@ pcs=%@ v%s\n", cn,
+                          NSStringFromClass(vc.view.class), NSStringFromCGSize(vc.preferredContentSize), XC_VERSION];
+    for (Class c = object_getClass(vc); c && c != UIViewController.class && c != NSObject.class; c = class_getSuperclass(c)) {
+        unsigned int n = 0;
+        Method *m = class_copyMethodList(c, &n);
+        for (unsigned int i = 0; i < n; i++) {
+            NSString *nm = NSStringFromSelector(method_getName(m[i]));
+            if ([nm rangeOfString:@"xpand" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                [nm rangeOfString:@"referred" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                [nm rangeOfString:@"ontentSize" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                [nm rangeOfString:@"eight" options:NSCaseInsensitiveSearch].location != NSNotFound)
+                [x appendFormat:@"  %@ %@\n", NSStringFromClass(c), nm];
+        }
+        free(m);
+    }
+    LGWriteDiagnostic(@"ios26ccstyle-menu-vc.txt", x);
+}
+
+static void AdoptMenuController(UIViewController *vc) {
+    Class orig = object_getClass(vc);
+    if (orig != [vc class] || [NSStringFromClass(orig) hasPrefix:@"XCMenuVC_"]) return;   // swapped already, or observed
+    NSString *name = [@"XCMenuVC_" stringByAppendingString:NSStringFromClass(orig)];
+    Class sub = NSClassFromString(name);
+    if (!sub) {
+        sub = objc_allocateClassPair(orig, name.UTF8String, 0);
+        if (!sub) return;
+        class_addMethod(sub, @selector(setPreferredContentSize:), (IMP)xcvc_setPCS, "v@:{CGSize=dd}");
+        SEL eh = NSSelectorFromString(@"preferredExpandedContentHeight");
+        if ([vc respondsToSelector:eh]) class_addMethod(sub, eh, (IMP)xcvc_expandedH, "d@:");
+        objc_registerClassPair(sub);
+    }
+    object_setClass(vc, sub);
+}
+
 static void SpringRect(CALayer *l, CGSize fs, CGPoint fp, CGSize ts, CGPoint tp, NSString *tag) {
     CASpringAnimation *b = [CASpringAnimation animationWithKeyPath:@"bounds"];
     b.fromValue = [NSValue valueWithCGRect:CGRectMake(0.0, 0.0, fs.width, fs.height)];
@@ -3203,6 +3307,8 @@ static void LayoutMenuContent(UIView *content) {
     CGFloat W = cardW;
 
     UIView *list = nil, *footer = nil;
+    NSInteger rowCount = -1;
+    CGFloat rowH = 44.0;
     NSMutableArray<UIView *> *thin = [NSMutableArray array];
     for (UIView *s in content.subviews) {
         if ([s isKindOfClass:UILabel.class]) { s.hidden = YES; continue; }                     // header title and status line
@@ -3229,7 +3335,12 @@ static void LayoutMenuContent(UIView *content) {
                 if (!CGRectEqualToRect(c.frame, list.bounds)) c.frame = list.bounds;
                 UIScrollView *sc = (UIScrollView *)c;
                 for (UIView *st in sc.subviews) {
-                    if (![st isKindOfClass:UIStackView.class] || fabs(st.frame.size.width - W) < 0.5) continue;
+                    if (![st isKindOfClass:UIStackView.class]) continue;
+                    UIStackView *stack = (UIStackView *)st;
+                    rowCount = (NSInteger)stack.arrangedSubviews.count;
+                    if (rowCount) rowH = stack.arrangedSubviews.firstObject.bounds.size.height > 20.0 ? stack.arrangedSubviews.firstObject.bounds.size.height : rowH;
+                    if (fabs(stack.spacing - 6.0) > 0.1) stack.spacing = 6.0;
+                    if (fabs(st.frame.size.width - W) < 0.5) continue;
                     CGRect f = st.frame; f.size.width = W; st.frame = f;
                 }
                 if (fabs(sc.contentSize.width - W) > 0.5) sc.contentSize = CGSizeMake(W, sc.contentSize.height);
@@ -3237,6 +3348,24 @@ static void LayoutMenuContent(UIView *content) {
             }
             // the dark square under the rows (plus-darker, no corners): a well for the stock layout, a box on glass
             if (c.layer.compositingFilter || c.bounds.size.height > 60.0) c.hidden = YES;
+        }
+    }
+
+    // the height the list needs: the card follows it, up to what fits under the header
+    if (rowCount >= 0) {
+        CGFloat rows = rowCount > 0 ? rowCount * rowH + (rowCount - 1) * 6.0 : 2.0 * rowH + 6.0;
+        CGFloat wantH = top + rows + 8.0 + (footer ? footerH + bottomPad : bottomPad);
+        wantH = MAX(190.0, MIN(MIN(504.0, ws.height * 0.62), ceil(wantH)));
+        UIViewController *vc = MenuController(content);
+        if (vc) {
+            AdoptMenuController(vc);
+            LogMenuController(vc);
+            NSNumber *cur = objc_getAssociatedObject(vc, kMenuWantHKey);
+            if (!cur || fabs(cur.doubleValue - wantH) > 1.0) {
+                objc_setAssociatedObject(vc, kMenuWantHKey, @(wantH), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                CGSize pcs = vc.preferredContentSize;
+                vc.preferredContentSize = CGSizeMake(pcs.width > 1.0 ? pcs.width : W0, wantH);
+            }
         }
     }
 
@@ -3286,6 +3415,13 @@ static void LayoutMenuContent(UIView *content) {
         }
         if (!objc_getAssociatedObject(content, kMenuOpenKey)) {
             objc_setAssociatedObject(content, kMenuOpenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            __weak UIView *wc = content, *wp = panel;
+            for (NSNumber *d in @[@0.0, @0.06, @0.2, @0.45, @0.9, @1.5]) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    UIView *c = wc, *pn = wp;
+                    if (c && pn && objc_getAssociatedObject(c, kMenuOpenKey)) RestorePageAlphas(pn);
+                });
+            }
             if (!CGRectIsNull(src))
                 AnimateMenuCardOpen(mc, CGRectMake(src.origin.x - pwX, src.origin.y - pwY, src.size.width, src.size.height), cr,
                                     MIN(src.size.height / 2.0, 32.0), r);
@@ -3304,6 +3440,10 @@ static void MenuNoteTouch(UIWindow *w, UIEvent *e) {
             for (UIView *s in a.subviews) {
                 if (object_getClass(s) != gMenuContentClass || s.bounds.size.width >= 250.0 || s.bounds.size.width < 20.0) continue;
                 objc_setAssociatedObject(s, kMenuSrcKey, [NSValue valueWithCGRect:[s convertRect:s.bounds toView:nil]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                if (!gPageAlphas) gPageAlphas = [NSMapTable weakToStrongObjectsMapTable];
+                [gPageAlphas removeAllObjects];
+                int budget = 1200;
+                SnapshotPageAlphas(w, 0, &budget);
                 return;
             }
         }
