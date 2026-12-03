@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.34
+// IOS26CCStyle 0.4.35
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.34"
+#define XC_VERSION "0.4.35"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -3099,6 +3099,8 @@ static void LayoutMenuContent(UIView *content) {
     if (!gEnabled || !gStyleMenus) return;
     CGFloat W = content.bounds.size.width, H = content.bounds.size.height;
     if (W < 250.0 || H < 250.0) return;   // a tile that uses the row class (Focus, Screen Mirroring) is not a list card
+    CGSize ws = content.window ? content.window.bounds.size : CGSizeMake(10000.0, 10000.0);
+    if (W > ws.width - 12.0 || H > ws.height * 0.85) return;   // nor is the page
     UIView *list = nil, *footer = nil;
     NSMutableArray<UIView *> *thin = [NSMutableArray array];
     for (UIView *s in content.subviews) {
@@ -3189,7 +3191,12 @@ static void StyleMenuItem(UIView *item, BOOL entering) {
         c = p;
         if (!p.superview || [p isKindOfClass:UIWindow.class]) break;
     }
-    if (content && (content.bounds.size.width < 250.0 || content.bounds.size.height < 250.0)) return;   // a tile, not a list card
+    // a list card is a card: not a tile (142 x 64) and not the page (the full width of the window, which the
+    // audit showed hiding the page itself)
+    if (content) {
+        CGSize cs = content.bounds.size, ws = item.window.bounds.size;
+        if (cs.width < 250.0 || cs.height < 250.0 || cs.width > ws.width - 12.0 || cs.height > ws.height * 0.85) return;
+    }
     if (content) AdoptMenuContent(content);
     static int traced;
     if (gDebugDump && traced < 6) {
@@ -3531,7 +3538,6 @@ static void CCAuditRun(UIScrollView *sv) {
         BOOL still = a.layer.animationKeys.count == 0;
         if (still && a.alpha < 0.02) { a.alpha = 1.0; healed++; }
         if (still && a.layer.opacity < 0.02) { a.layer.opacity = 1.0; healed++; }
-        if (a.hidden) { a.hidden = NO; healed++; }
         if (a.layer.speed < 0.01) { a.layer.speed = 1.0; healed++; }
     }
     NSMutableArray *pages = [NSMutableArray array];
@@ -3546,7 +3552,6 @@ static void CCAuditRun(UIScrollView *sv) {
         if (vis && p.layer.animationKeys.count == 0) {
             if (p.alpha < 0.02) { p.alpha = 1.0; healed++; }
             if (p.layer.opacity < 0.02) { p.layer.opacity = 1.0; healed++; }
-            if (p.hidden) { p.hidden = NO; healed++; }
         }
     }
     NSUInteger glass = 0, glassHidden = 0;
