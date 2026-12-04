@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.46
+// IOS26CCStyle 0.4.47
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.46"
+#define XC_VERSION "0.4.47"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -3346,6 +3346,13 @@ static CGFloat xcvc_expandedH(UIViewController *self, SEL _cmd) {
     return want > 0.0 ? want : h;
 }
 
+// the rows of the reference list are about 58 pt, the stock ones 44
+static CGFloat xcvc_rowH(UIViewController *self, SEL _cmd) {
+    IMP o = VCOrigIMP(self, _cmd);
+    CGFloat h = o ? ((CGFloat (*)(id, SEL))o)(self, _cmd) : 44.0;
+    return MenuWantHeight(self) > 0.0 ? MAX(h, 58.0) : h;
+}
+
 static UIViewController *MenuController(UIView *content) {
     for (UIResponder *r = content.nextResponder; r; r = r.nextResponder)
         if ([r isKindOfClass:UIViewController.class]) return (UIViewController *)r;
@@ -3383,11 +3390,12 @@ static void AdoptMenuController(UIViewController *vc) {
     NSString *mark = [NSString stringWithFormat:@"%p|adopted", (void *)c];
     if (gVCOrig[mark]) return;
     gVCOrig[mark] = [NSValue valueWithPointer:NULL];
-    struct { const char *sel; IMP imp; } list[2] = {
+    struct { const char *sel; IMP imp; } list[3] = {
         { "setPreferredContentSize:", (IMP)xcvc_setPCS },
         { "preferredExpandedContentHeight", (IMP)xcvc_expandedH },
+        { "_defaultMenuItemHeight", (IMP)xcvc_rowH },
     };
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         SEL sel = sel_registerName(list[i].sel);
         Method m = class_getInstanceMethod(c, sel);
         if (!m) continue;
@@ -3501,7 +3509,11 @@ static void LayoutMenuContent(UIView *content) {
         BOOL header = t.frame.origin.y < H * 0.5;
         if (header) { MenuHide(content, t); continue; }
         t.hidden = NO;
-        CGRect tf = CGRectMake(x0, footerY - 0.5, W, t.bounds.size.height);
+        t.layer.filters = nil;
+        t.layer.compositingFilter = nil;
+        t.alpha = 1.0;
+        t.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.20];
+        CGRect tf = CGRectMake(x0, footerY - 0.5, W, MAX(0.5, 1.0 / MAX(1.0, win.screen.scale)));
         if (!CGRectEqualToRect(t.frame, tf)) t.frame = tf;
     }
     if (footer && !CGRectEqualToRect(footer.frame, CGRectMake(x0, footerY, W, footerH))) footer.frame = CGRectMake(x0, footerY, W, footerH);
@@ -3602,10 +3614,16 @@ static void LayoutMenuContent(UIView *content) {
             g.glassRadius = r;
             g.glassDark = dark;
             // a menu is frosted, not clear: what is behind it (the tiles) shows only as a soft tone, never as shapes
-            g.backgroundColor = dark ? [UIColor colorWithWhite:0.10 alpha:0.50] : [UIColor colorWithWhite:0.96 alpha:0.50];
+            g.backgroundColor = dark ? [UIColor colorWithWhite:0.10 alpha:0.42] : [UIColor colorWithWhite:0.96 alpha:0.46];
             [g attachFilter];
         }
         ApplyDecor(mc, mc.bounds, r);
+        {   // the reference menu has a quiet edge: a soft hairline, no streak or glints
+            CALayer *e = objc_getAssociatedObject(mc, kEdgesKey);
+            if (e) e.opacity = 0.6;
+            const void *soft[] = { kSheenKey, kHotTLKey, kHotBRKey, kStreakKey };
+            for (size_t i = 0; i < 4; i++) { CALayer *l = objc_getAssociatedObject(mc, soft[i]); if (l) l.opacity = 0.3; }
+        }
         if (!gMenuPanels) gMenuPanels = [NSHashTable weakObjectsHashTable];
         [gMenuPanels addObject:panel];
         HideDecor(panel);
@@ -3772,6 +3790,20 @@ static void StyleMenuItem(UIView *item, BOOL entering) {
             s.layer.masksToBounds = YES;
         }
     }
+    if (labs.count && content) {   // the reference rows are bigger: a 16 pt name over a 13 pt status
+        for (NSUInteger i = 0; i < labs.count && i < 2; i++) {
+            for (UIView *l in labs[i].subviews) {
+                if (![l isKindOfClass:UILabel.class]) continue;
+                UILabel *ul = (UILabel *)l;
+                CGFloat fs = i == 0 ? 16.0 : 13.0;
+                if (fabs(ul.font.pointSize - fs) > 0.1) {
+                    ul.font = [UIFont systemFontOfSize:fs weight:UIFontWeightRegular];
+                    CGRect f = labs[i].frame; f.size.height = ul.text.length > 0 && ![ul.text isEqualToString:@"(null)"] ? ceil(fs * 1.22) : 0.0;
+                    labs[i].frame = f; ul.frame = labs[i].bounds;
+                }
+            }
+        }
+    }
     if (labs.count) {
         UIView *title = labs[0], *sub = labs.count > 1 ? labs[1] : nil;
         CGFloat th = title.bounds.size.height, sh = sub ? sub.bounds.size.height : 0.0;
@@ -3783,36 +3815,8 @@ static void StyleMenuItem(UIView *item, BOOL entering) {
         if (sub) sub.frame = CGRectMake(x, y0 + th + 2.0, w, sh);
         if (footer) for (UIView *l in title.subviews) if ([l isKindOfClass:UILabel.class]) ((UILabel *)l).textAlignment = NSTextAlignmentLeft;
     }
-    // the line between two rows: under every row that has a device in it except the last one
-    BOOL showSep = NO;
-    if ([item.superview isKindOfClass:UIStackView.class] && labs.count) {
-        UIStackView *st = (UIStackView *)item.superview;
-        NSInteger mine = (NSInteger)[st.arrangedSubviews indexOfObject:item], lastFull = -1;
-        for (NSUInteger i = 0; i < st.arrangedSubviews.count; i++) {
-            UIView *row = st.arrangedSubviews[i];
-            NSString *t = nil;
-            for (UIView *c in row.subviews) {
-                if (![NSStringFromClass(c.class) isEqualToString:@"BSUIEmojiLabelView"]) continue;
-                for (UIView *l in c.subviews) if ([l isKindOfClass:UILabel.class]) t = ((UILabel *)l).text;
-                break;
-            }
-            if ([t stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].length) lastFull = (NSInteger)i;
-        }
-        NSString *mt = nil;
-        for (UIView *l in labs[0].subviews) if ([l isKindOfClass:UILabel.class]) mt = ((UILabel *)l).text;
-        showSep = mine >= 0 && mine < lastFull && [mt stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].length > 0;
-    }
-    for (UIView *sp in seps) {
-        sp.hidden = !showSep;
-        if (!showSep) continue;
-        CGFloat px = 1.0 / MAX(1.0, item.window.screen.scale);
-        sp.layer.filters = nil;
-        sp.layer.compositingFilter = nil;
-        sp.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.20];
-        sp.alpha = 1.0;
-        CGRect sf = CGRectMake(28.0, b.height - px, MAX(0.0, b.width - 28.0 - 20.0), px);
-        if (!CGRectEqualToRect(sp.frame, sf)) sp.frame = sf;
-    }
+    // after the reference: no line between the rows, only the one above the footer (laid out with the card)
+    for (UIView *sp in seps) sp.hidden = YES;
     if (entering) AnimateMenuRow(item);
 }
 
