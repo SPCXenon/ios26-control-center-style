@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.43
+// IOS26CCStyle 0.4.44
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.43"
+#define XC_VERSION "0.4.44"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -699,11 +699,11 @@ static void StrokeDiag(CGContextRef c, CGSize size, CGFloat radius, CGFloat inse
 static NSCache<NSString *, UIImage *> *gEdgeCache;
 static NSUInteger gEdgeCacheGen;
 
-static UIImage *EdgeImage(CGFloat cap, CGFloat radius, BOOL dark, CGFloat scale) {
+static UIImage *EdgeImage(CGFloat cap, CGFloat radius, BOOL dark, CGFloat scale, BOOL wide) {
     if (!gEdgeCache) gEdgeCache = [NSCache new];
     if (gEdgeCacheGen != gGeneration) { [gEdgeCache removeAllObjects]; gEdgeCacheGen = gGeneration; }
     BOOL contrast = IncreaseContrastOn();   // part of the cache key: the same shape, a stronger edge
-    NSString *key = [NSString stringWithFormat:@"%.0f|%.1f|%d|%.0f|%d|%ld", cap, radius, dark, scale, contrast, (long)gSpecStyle];
+    NSString *key = [NSString stringWithFormat:@"%.0f|%.1f|%d|%.0f|%d|%ld|%d", cap, radius, dark, scale, contrast, (long)gSpecStyle, wide];
     UIImage *img = [gEdgeCache objectForKey:key];
     if (img) return img;
 
@@ -712,8 +712,12 @@ static UIImage *EdgeImage(CGFloat cap, CGFloat radius, BOOL dark, CGFloat scale)
     CGFloat rs   = gReflect * 2.0;
     // the refracted edge is bright and busy: the highlight over it needs a little more to stay readable
     CGFloat rimE = MIN(1.0, gRim * gRimMul) * (contrast ? 1.35 : 1.0) * (gRefract ? 1.25 : 1.0);
+    // a long, low tile (2 x 1, 3 x 1, a slider) has a corner radius as big as half its height: the highlight there
+    // is shorter and softer than on a square tile
+    if (wide) rimE *= 0.65;
     CGFloat pk   = MIN(1.0, 0.6 + 0.4 * rs);
     CGFloat specFade = MAX(1.0, MIN(cap, radius * (0.12 + 1.88 * gSpecLen)));   // how far the highlight runs down the sides
+    if (wide) specFade = MAX(1.0, MIN(specFade, 24.0));
     BOOL wantOutline = gEdgeDark > 0.001;
     CGFloat olW = 0.5;                                   // the dark outline: the outermost half point
     CGFloat rimInset = wantOutline ? olW : 0.0;
@@ -745,7 +749,7 @@ static UIImage *EdgeImage(CGFloat cap, CGFloat radius, BOOL dark, CGFloat scale)
             // corners are lit, at the top the line runs all the way round
             CGFloat m = MIN(1.0, rimE * 1.5);
             CGFloat L = pow(MAX(0.0, MIN(1.0, gSpecLen)), 1.4);
-            CGFloat edge = 0.04 + 0.96 * L;          // how much of the hairline is left along the straight run
+            CGFloat edge = (0.04 + 0.96 * L) * (wide ? 0.6 : 1.0);   // how much of the hairline is left along the straight run
             const CGFloat bw[3] = { 1.6, 3.2, 5.0 };
             const CGFloat ba[3] = { 0.16, 0.10, 0.06 };
             CGFloat sideFade = MAX(2.0, MIN(radius * 1.2, size.height / 2.0 - 1.0));
@@ -886,13 +890,15 @@ static void ApplyDecor(UIView *v, CGRect b, CGFloat radius) {
     }
 
     // style: only when a setting, the appearance or the corner shape changed
-    NSString *sig = [NSString stringWithFormat:@"%lu|%d|%d|%.0f|%.1f|%d",
-                     (unsigned long)gGeneration, dark, circle, cap, radius, contrast];
+    NSString *sig = [NSString stringWithFormat:@"%lu|%d|%d|%.0f|%.1f|%d|%d",
+                     (unsigned long)gGeneration, dark, circle, cap, radius, contrast,
+                     b.size.width > b.size.height * 1.5 || b.size.height > b.size.width * 1.5];
     if (![objc_getAssociatedObject(v, kSigKey) isEqualToString:sig]) {
         objc_setAssociatedObject(v, kSigKey, sig, OBJC_ASSOCIATION_COPY_NONATOMIC);
 
         if (wantEdges) {
-            UIImage *img = EdgeImage(cap, MIN(radius, cap), dark, scale);
+            BOOL wideTile = b.size.width > b.size.height * 1.5 || b.size.height > b.size.width * 1.5;
+            UIImage *img = EdgeImage(cap, MIN(radius, cap), dark, scale, wideTile);
             edges.contents = (__bridge id)img.CGImage;
             edges.contentsScale = scale;
             CGFloat S = 2.0 * cap + 2.0;
@@ -3553,6 +3559,8 @@ static void LayoutMenuContent(UIView *content) {
             [gMenuCards addObject:mc];
             objc_setAssociatedObject(content, kMenuCardKey, mc, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
+        for (UIView *o in panel.subviews.copy)    // a card left behind by a content view the system has since replaced
+            if ([o isKindOfClass:XCMenuCardView.class] && o != mc) [o removeFromSuperview];
         if (mc.hidden) mc.hidden = NO;
         NSArray *sib = panel.subviews;
         if (mc.superview != panel || [sib indexOfObject:mc] > [sib indexOfObject:content]) [panel insertSubview:mc belowSubview:content];
@@ -3588,7 +3596,7 @@ static void LayoutMenuContent(UIView *content) {
             for (NSNumber *d in @[@0.0, @0.06, @0.2, @0.45, @0.9, @1.5]) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                     UIView *c = wc, *pn = wp;
-                    if (c && pn && objc_getAssociatedObject(c, kMenuOpenKey)) RestorePageAlphas(pn);
+                    if (c && pn && objc_getAssociatedObject(c, kMenuOpenKey)) { RestorePageAlphas(pn); HideInnerGlass(pn, nil, YES, 0); }
                 });
             }
             if (!CGRectIsNull(src))

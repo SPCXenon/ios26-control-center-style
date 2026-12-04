@@ -254,25 +254,31 @@ static BOOL RunTool(NSArray<NSString *> *paths, NSArray<NSString *> *args) {
     [self presentViewController:nav animated:YES completion:nil];
 }
 
-// Collecting a bug report used to mean copying a dozen files off the phone one at a time. This writes
-// one archive file with every log in it and hands it to the share sheet (AirDrop, Files, mail), so a
-// report is self-contained and complete instead of a trimmed transcript.
+// Collecting a bug report: every log is written as a file of its own (plus the build fingerprint) and all of
+// them go to the share sheet together (AirDrop, Files, mail, Copy), so a report is complete and each log can be
+// read or sent by itself.
 - (void)collectLogs {
-    NSMutableString *all = [NSMutableString stringWithFormat:@"%@\n", LGFingerprint()];
-    for (NSArray<NSString *> *entry in LGLogEntries()) {
-        NSString *text = [NSString stringWithContentsOfFile:LGLogFile(entry[1])
-                                                  encoding:NSUTF8StringEncoding error:NULL];
-        if (text.length > 300000) text = [@"...\n" stringByAppendingString:[text substringFromIndex:text.length - 300000]];
-        [all appendFormat:@"===== %@ (%@) =====\n%@\n\n", entry[0], entry[1],
-            text.length ? text : @"(missing, empty or not readable)"];
-    }
-    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"IOS26CCStyle-logs.txt"];
-    if (![all writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL]) {
-        [self alertTitle:@"Could not write the archive" message:path];
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"IOS26CCStyle-logs"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm removeItemAtPath:dir error:NULL];
+    if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL]) {
+        [self alertTitle:@"Could not write the logs" message:dir];
         return;
     }
-    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]]
-                                                                     applicationActivities:nil];
+    NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+    NSString *fp = [LGFingerprint() stringByAppendingString:@"\n"];
+    NSString *fpPath = [dir stringByAppendingPathComponent:@"fingerprint.txt"];
+    if ([fp writeToFile:fpPath atomically:YES encoding:NSUTF8StringEncoding error:NULL]) [urls addObject:[NSURL fileURLWithPath:fpPath]];
+    for (NSArray<NSString *> *entry in LGLogEntries()) {
+        NSString *text = [NSString stringWithContentsOfFile:LGLogFile(entry[1]) encoding:NSUTF8StringEncoding error:NULL];
+        if (!text.length) continue;
+        if (text.length > 300000) text = [@"...\n" stringByAppendingString:[text substringFromIndex:text.length - 300000]];
+        NSString *name = entry[1].lastPathComponent;
+        if (!name.pathExtension.length) name = [name stringByAppendingString:@".txt"];
+        NSString *path = [dir stringByAppendingPathComponent:name];
+        if ([text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL]) [urls addObject:[NSURL fileURLWithPath:path]];
+    }
+    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:urls applicationActivities:nil];
     share.popoverPresentationController.sourceView = self.view;
     share.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds),
                                                                CGRectGetMidY(self.view.bounds), 1.0, 1.0);
