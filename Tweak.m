@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.48
+// IOS26CCStyle 0.4.49
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.48"
+#define XC_VERSION "0.4.49"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -3416,7 +3416,7 @@ static void SpringRect(CALayer *l, CGSize fs, CGPoint fp, CGSize ts, CGPoint tp,
     p.fromValue = [NSValue valueWithCGPoint:fp];
     p.toValue   = [NSValue valueWithCGPoint:tp];
     for (CASpringAnimation *a in @[b, p]) {
-        a.mass = 1.0; a.damping = 30.0; a.stiffness = 300.0; a.initialVelocity = 0.0;
+        a.mass = 1.0; a.damping = 17.6; a.stiffness = 120.0; a.initialVelocity = 0.0;
         a.duration = a.settlingDuration;
         if (hold) { a.fillMode = kCAFillModeForwards; a.removedOnCompletion = NO; }
     }
@@ -3426,7 +3426,7 @@ static void SpringRect(CALayer *l, CGSize fs, CGPoint fp, CGSize ts, CGPoint tp,
 
 static CFTimeInterval MenuMorphTime(void) {
     CASpringAnimation *a = [CASpringAnimation animationWithKeyPath:@"bounds"];
-    a.mass = 1.0; a.damping = 30.0; a.stiffness = 300.0;
+    a.mass = 1.0; a.damping = 17.6; a.stiffness = 120.0;
     return a.settlingDuration;
 }
 
@@ -3465,7 +3465,7 @@ static void AnimateMenuCardOpen(XCMenuCardView *card, UIView *content, CGRect fr
     // the rows come in after the shape, not with it
     CABasicAnimation *f = [CABasicAnimation animationWithKeyPath:@"opacity"];
     f.fromValue = @0.0; f.toValue = @1.0;
-    f.beginTime = CACurrentMediaTime() + 0.14; f.duration = 0.2;
+    f.beginTime = CACurrentMediaTime() + 0.22; f.duration = 0.25;
     f.fillMode = kCAFillModeBackwards;
     [content.layer addAnimation:f forKey:@"xc.menu.fade"];
 }
