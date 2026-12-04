@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.47
+// IOS26CCStyle 0.4.48
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.47"
+#define XC_VERSION "0.4.48"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -3242,6 +3242,8 @@ static void MenuHide(UIView *content, UIView *v) {
 
 // The card is gone (the content is a tile again, or off screen): the tile gets back its glyph, its label and
 // whatever else the card hid, and the card's own glass goes.
+static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc);
+
 static void CloseMenuCard(UIView *content) {
     if (!objc_getAssociatedObject(content, kMenuOpenKey)) return;
     objc_setAssociatedObject(content, kMenuOpenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -3255,7 +3257,7 @@ static void CloseMenuCard(UIView *content) {
         v.userInteractionEnabled = YES;
     }
     XCMenuCardView *mc = objc_getAssociatedObject(content, kMenuCardKey);
-    if (mc) mc.hidden = YES;
+    if (mc && !mc.hidden) AnimateMenuCardClose(content, mc);
     HideInnerGlass(panel, nil, NO, 0);
     if (panel) [gMenuPanels removeObject:panel];
     [panel setNeedsLayout];
@@ -3404,7 +3406,9 @@ static void AdoptMenuController(UIViewController *vc) {
     }
 }
 
-static void SpringRect(CALayer *l, CGSize fs, CGPoint fp, CGSize ts, CGPoint tp, NSString *tag) {
+static const void *kMenuCloseTokenKey = &kMenuCloseTokenKey;   // on the card: bumped by every close and open
+
+static void SpringRect(CALayer *l, CGSize fs, CGPoint fp, CGSize ts, CGPoint tp, NSString *tag, BOOL hold) {
     CASpringAnimation *b = [CASpringAnimation animationWithKeyPath:@"bounds"];
     b.fromValue = [NSValue valueWithCGRect:CGRectMake(0.0, 0.0, fs.width, fs.height)];
     b.toValue   = [NSValue valueWithCGRect:CGRectMake(0.0, 0.0, ts.width, ts.height)];
@@ -3414,25 +3418,93 @@ static void SpringRect(CALayer *l, CGSize fs, CGPoint fp, CGSize ts, CGPoint tp,
     for (CASpringAnimation *a in @[b, p]) {
         a.mass = 1.0; a.damping = 30.0; a.stiffness = 300.0; a.initialVelocity = 0.0;
         a.duration = a.settlingDuration;
+        if (hold) { a.fillMode = kCAFillModeForwards; a.removedOnCompletion = NO; }
     }
     [l addAnimation:b forKey:[@"xc.menu.b." stringByAppendingString:tag]];
     [l addAnimation:p forKey:[@"xc.menu.p." stringByAppendingString:tag]];
 }
 
+static CFTimeInterval MenuMorphTime(void) {
+    CASpringAnimation *a = [CASpringAnimation animationWithKeyPath:@"bounds"];
+    a.mass = 1.0; a.damping = 30.0; a.stiffness = 300.0;
+    return a.settlingDuration;
+}
+
+// The corners follow the reference: from the tile's they swell to an oval while the shape is still small and
+// squashed, then settle to the card's. The same curve backwards when it closes.
+static void MorphRadius(CALayer *l, CGFloat a, CGFloat b, BOOL opening, BOOL hold) {
+    CAKeyframeAnimation *k = [CAKeyframeAnimation animationWithKeyPath:@"cornerRadius"];
+    k.values = @[@(a), @(MAX(MAX(a, b), 64.0)), @(b)];
+    k.keyTimes = opening ? @[@0.0, @0.35, @1.0] : @[@0.0, @0.65, @1.0];
+    k.timingFunctions = @[[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut],
+                          [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut]];
+    k.duration = MenuMorphTime();
+    if (hold) { k.fillMode = kCAFillModeForwards; k.removedOnCompletion = NO; }
+    [l addAnimation:k forKey:opening ? @"xc.menu.r" : @"xc.menu.rc"];
+}
+
 // The card grows out of the tile it opened from: its box (and the glass and rim inside it) from the tile's
-// box to its own, the corners with it.
-static void AnimateMenuCardOpen(XCMenuCardView *card, CGRect from, CGRect to, CGFloat fromR, CGFloat toR) {
+// box to its own, the corners with it, the list fading in once the shape is about there.
+static void AnimateMenuCardOpen(XCMenuCardView *card, UIView *content, CGRect from, CGRect to, CGFloat fromR, CGFloat toR) {
+    objc_setAssociatedObject(card, kMenuCloseTokenKey, @([objc_getAssociatedObject(card, kMenuCloseTokenKey) integerValue] + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    for (CALayer *l in [@[card.layer] arrayByAddingObjectsFromArray:card.layer.sublayers ?: @[]]) {
+        for (NSString *k in l.animationKeys) if ([k hasPrefix:@"xc.menu.b.close"] || [k hasPrefix:@"xc.menu.p.close"] || [k isEqualToString:@"xc.menu.rc"] || [k isEqualToString:@"xc.menu.fade"]) [l removeAnimationForKey:k];
+    }
+    card.layer.opacity = 1.0;
     if (!MotionAllowed() || from.size.width < 20.0 || from.size.height < 20.0) return;
     SpringRect(card.layer, from.size, CGPointMake(CGRectGetMidX(from), CGRectGetMidY(from)),
-               to.size, CGPointMake(CGRectGetMidX(to), CGRectGetMidY(to)), @"card");
-    CASpringAnimation *cr = Spring(@"cornerRadius", fromR, toR, 30.0, 300.0);
-    [card.layer addAnimation:cr forKey:@"xc.menu.r"];
+               to.size, CGPointMake(CGRectGetMidX(to), CGRectGetMidY(to)), @"card", NO);
+    MorphRadius(card.layer, fromR, toR, YES, NO);
     int i = 0;
     for (CALayer *sl in card.layer.sublayers) {
         if (sl.hidden) continue;
         SpringRect(sl, from.size, CGPointMake(from.size.width / 2.0, from.size.height / 2.0),
-                   to.size, CGPointMake(to.size.width / 2.0, to.size.height / 2.0), [NSString stringWithFormat:@"%d", i++]);
+                   to.size, CGPointMake(to.size.width / 2.0, to.size.height / 2.0), [NSString stringWithFormat:@"%d", i++], NO);
+        if (sl.cornerRadius > 0.0) MorphRadius(sl, fromR, sl.cornerRadius, YES, NO);
     }
+    // the rows come in after the shape, not with it
+    CABasicAnimation *f = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    f.fromValue = @0.0; f.toValue = @1.0;
+    f.beginTime = CACurrentMediaTime() + 0.14; f.duration = 0.2;
+    f.fillMode = kCAFillModeBackwards;
+    [content.layer addAnimation:f forKey:@"xc.menu.fade"];
+}
+
+// The card goes back into the tile it came from, the reverse of the way out; then it is hidden.
+static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc) {
+    NSValue *sv = objc_getAssociatedObject(content, kMenuSrcKey);
+    UIView *host = mc.superview;
+    if (!MotionAllowed() || !sv || !host || !mc.window) { mc.hidden = YES; return; }
+    CGRect src = [host convertRect:sv.CGRectValue fromView:nil];
+    if (src.size.width < 20.0 || src.size.height < 20.0 || mc.bounds.size.width < 100.0) { mc.hidden = YES; return; }
+    NSInteger token = [objc_getAssociatedObject(mc, kMenuCloseTokenKey) integerValue] + 1;
+    objc_setAssociatedObject(mc, kMenuCloseTokenKey, @(token), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CGSize fs = mc.bounds.size;
+    CGPoint fp = mc.layer.position;
+    CGFloat fromR = mc.layer.cornerRadius, toR = MIN(src.size.height / 2.0, 32.0);
+    SpringRect(mc.layer, fs, fp, src.size, CGPointMake(CGRectGetMidX(src), CGRectGetMidY(src)), @"closecard", YES);
+    MorphRadius(mc.layer, fromR, toR, NO, YES);
+    int i = 0;
+    for (CALayer *sl in mc.layer.sublayers) {
+        if (sl.hidden) continue;
+        SpringRect(sl, fs, CGPointMake(fs.width / 2.0, fs.height / 2.0), src.size,
+                   CGPointMake(src.size.width / 2.0, src.size.height / 2.0), [NSString stringWithFormat:@"close%d", i++], YES);
+        if (sl.cornerRadius > 0.0) MorphRadius(sl, sl.cornerRadius, toR, NO, YES);
+    }
+    CABasicAnimation *f = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    f.fromValue = @1.0; f.toValue = @0.0;
+    f.beginTime = CACurrentMediaTime() + MenuMorphTime() * 0.55; f.duration = 0.18;
+    f.fillMode = kCAFillModeBoth; f.removedOnCompletion = NO;
+    [mc.layer addAnimation:f forKey:@"xc.menu.fade"];
+    __weak XCMenuCardView *wm = mc;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((MenuMorphTime() + 0.05) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        XCMenuCardView *m = wm;
+        if (!m || [objc_getAssociatedObject(m, kMenuCloseTokenKey) integerValue] != token) return;   // opened again meanwhile
+        m.hidden = YES;
+        for (CALayer *l in [@[m.layer] arrayByAddingObjectsFromArray:m.layer.sublayers ?: @[]]) {
+            for (NSString *k in l.animationKeys) if ([k hasPrefix:@"xc.menu."]) [l removeAnimationForKey:k];
+        }
+    });
 }
 
 static void RegisterGlassView(XCGlassView *g) {
@@ -3656,7 +3728,7 @@ static void LayoutMenuContent(UIView *content) {
                 });
             }
             if (!CGRectIsNull(src))
-                AnimateMenuCardOpen(mc, CGRectMake(src.origin.x - pwX, src.origin.y - pwY, src.size.width, src.size.height), cr,
+                AnimateMenuCardOpen(mc, content, CGRectMake(src.origin.x - pwX, src.origin.y - pwY, src.size.width, src.size.height), cr,
                                     MIN(src.size.height / 2.0, 32.0), r);
         }
     }
