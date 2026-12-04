@@ -267,6 +267,7 @@ static BOOL RunTool(NSArray<NSString *> *paths, NSArray<NSString *> *args) {
     }
     NSMutableArray<NSURL *> *urls = [NSMutableArray array];
     NSString *fp = [LGFingerprint() stringByAppendingString:@"\n"];
+    NSMutableString *combined = [NSMutableString stringWithString:fp];   // also on the pasteboard, so a paste is never a stale one
     NSString *fpPath = [dir stringByAppendingPathComponent:@"fingerprint.txt"];
     if ([fp writeToFile:fpPath atomically:YES encoding:NSUTF8StringEncoding error:NULL]) [urls addObject:[NSURL fileURLWithPath:fpPath]];
     for (NSArray<NSString *> *entry in LGLogEntries()) {
@@ -277,7 +278,10 @@ static BOOL RunTool(NSArray<NSString *> *paths, NSArray<NSString *> *args) {
         if (!name.pathExtension.length) name = [name stringByAppendingString:@".txt"];
         NSString *path = [dir stringByAppendingPathComponent:name];
         if ([text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL]) [urls addObject:[NSURL fileURLWithPath:path]];
+        NSString *part = text.length > 60000 ? [@"...\n" stringByAppendingString:[text substringFromIndex:text.length - 60000]] : text;
+        [combined appendFormat:@"\n===== %@ =====\n%@\n", entry[0], part];
     }
+    UIPasteboard.generalPasteboard.string = combined;
     UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:urls applicationActivities:nil];
     share.popoverPresentationController.sourceView = self.view;
     share.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds),
