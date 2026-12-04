@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.50
+// IOS26CCStyle 0.4.51
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.50"
+#define XC_VERSION "0.4.51"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -3255,25 +3255,45 @@ static void MenuHide(UIView *content, UIView *v) {
 // whatever else the card hid, and the card's own glass goes.
 static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc);
 
+static CFTimeInterval MenuMorphTime(void);
+
 static void CloseMenuCard(UIView *content) {
     if (!objc_getAssociatedObject(content, kMenuOpenKey)) return;
     objc_setAssociatedObject(content, kMenuOpenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    NSHashTable *t = objc_getAssociatedObject(content, kMenuHiddenKey);
-    for (UIView *v in t.allObjects) v.hidden = NO;
-    [t removeAllObjects];
-    UIView *panel = content.superview;
-    for (UIView *v in panel.subviews) {
-        if (![NSStringFromClass(v.class) isEqualToString:@"CCUIControlTemplateView"]) continue;
-        v.layer.opacity = 1.0;
-        v.userInteractionEnabled = YES;
-    }
     XCMenuCardView *mc = objc_getAssociatedObject(content, kMenuCardKey);
-    if (mc && !mc.hidden) AnimateMenuCardClose(content, mc);
-    HideInnerGlass(panel, nil, NO, 0);
-    if (panel) [gMenuPanels removeObject:panel];
-    [panel setNeedsLayout];
-    [panel.superview setNeedsLayout];
-    [content setNeedsLayout];
+    __weak UIView *wc = content;
+    void (^restore)(void) = ^{
+        UIView *c = wc;
+        if (!c || objc_getAssociatedObject(c, kMenuOpenKey)) return;   // gone, or opened again meanwhile
+        [c.layer removeAnimationForKey:@"xc.menu.out"];
+        NSHashTable *t = objc_getAssociatedObject(c, kMenuHiddenKey);
+        for (UIView *v in t.allObjects) v.hidden = NO;
+        [t removeAllObjects];
+        UIView *panel = c.superview;
+        for (UIView *v in panel.subviews) {
+            if (![NSStringFromClass(v.class) isEqualToString:@"CCUIControlTemplateView"]) continue;
+            v.layer.opacity = 1.0;
+            v.userInteractionEnabled = YES;
+        }
+        HideInnerGlass(panel, nil, NO, 0);
+        if (panel) [gMenuPanels removeObject:panel];
+        [panel setNeedsLayout];
+        [panel.superview setNeedsLayout];
+        [c setNeedsLayout];
+    };
+    if (mc && !mc.hidden && MotionAllowed()) {
+        // the card goes back into its tile first; the stock card (the page-sized flash of the expanded module) and the
+        // tile's glyph stay out of sight until it has arrived
+        AnimateMenuCardClose(content, mc);
+        CABasicAnimation *o = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        o.fromValue = @1.0; o.toValue = @0.0; o.duration = 0.1;
+        o.fillMode = kCAFillModeForwards; o.removedOnCompletion = NO;
+        [content.layer addAnimation:o forKey:@"xc.menu.out"];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((MenuMorphTime() + 0.08) * NSEC_PER_SEC)), dispatch_get_main_queue(), restore);
+    } else {
+        if (mc) mc.hidden = YES;
+        restore();
+    }
 }
 
 // The stock close does not always lay the content out again: watch for it going away.
@@ -3559,8 +3579,6 @@ static void LayoutMenuContent(UIView *content) {
     CGFloat W = cardW;
 
     UIView *list = nil, *footer = nil;
-    NSInteger rowCount = -1;
-    CGFloat rowH = 44.0;
     NSMutableArray<UIView *> *thin = [NSMutableArray array];
     for (UIView *s in content.subviews) {
         if (s.bounds.size.height < 1.5 && !s.subviews.count) { [thin addObject:s]; continue; } // separators
@@ -3589,20 +3607,24 @@ static void LayoutMenuContent(UIView *content) {
     const CGFloat top = 12.0, footerH = 48.0, bottomPad = 6.0;
     // the card is as high as its list needs (rows, the footer, a little air) from the first layout on, not the
     // stock card's height, so it does not grow after it has opened; its top sits at the tile it came out of
-    CGFloat Hc = H, oy = 0.0;
-    for (UIView *st in sc.subviews) {
-        if (![st isKindOfClass:UIStackView.class]) continue;
+    CGFloat Hc = H, oy = 0.0, needH = 0.0;
+    if (sc) {   // the rows are the menu items under the scroll view, however deep
         NSInteger vis = 0;
         CGFloat rh = 0.0;
-        for (UIView *a in ((UIStackView *)st).arrangedSubviews) {
-            if (a.hidden || a.bounds.size.height < 20.0) continue;
-            vis++;
-            if (rh < 1.0) rh = a.bounds.size.height;
+        NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:sc];
+        for (NSUInteger i = 0; i < q.count && i < 120; i++) {
+            for (UIView *a in q[i].subviews) {
+                if ([NSStringFromClass(a.class) isEqualToString:@"CCUIMenuModuleItemView"]) {
+                    if (!a.hidden && a.bounds.size.height >= 20.0) { vis++; if (rh < 1.0) rh = a.bounds.size.height; }
+                    continue;
+                }
+                [q addObject:a];
+            }
         }
         CGFloat rows = MAX(vis, 2) * MAX(rh, 58.0);
         CGFloat need = top + rows + 8.0 + (footer ? footerH + bottomPad : bottomPad);
-        Hc = MIN(H, MAX(190.0, MIN(MIN(504.0, ws.height * 0.62), ceil(need))));
-        break;
+        needH = MAX(190.0, MIN(MIN(504.0, ws.height * 0.62), ceil(need)));
+        Hc = MIN(H, needH);
     }
     if (!CGRectIsNull(src)) oy = MAX(0.0, MIN(H - Hc, floor(CGRectGetMinY(src) - pwY - 6.0)));
     CGFloat footerY = footer ? oy + Hc - footerH - bottomPad : oy + Hc - bottomPad;
@@ -3629,9 +3651,6 @@ static void LayoutMenuContent(UIView *content) {
         }
         for (UIView *st in sc.subviews) {
             if (![st isKindOfClass:UIStackView.class]) continue;
-            UIStackView *stack = (UIStackView *)st;
-            rowCount = (NSInteger)stack.arrangedSubviews.count;
-            if (rowCount) rowH = stack.arrangedSubviews.firstObject.bounds.size.height > 20.0 ? stack.arrangedSubviews.firstObject.bounds.size.height : rowH;
             if (fabs(st.frame.size.width - W) < 0.5) continue;
             CGRect f = st.frame; f.size.width = W; st.frame = f;
         }
@@ -3664,10 +3683,8 @@ static void LayoutMenuContent(UIView *content) {
     }
 
     // the height the list needs: the card follows it, up to what fits under the header
-    if (rowCount >= 0) {
-        CGFloat rows = (rowCount > 0 ? rowCount : 2) * MAX(rowH, 58.0);
-        CGFloat wantH = top + rows + 8.0 + (footer ? footerH + bottomPad : bottomPad);
-        wantH = MAX(190.0, MIN(MIN(504.0, ws.height * 0.62), ceil(wantH)));
+    if (needH > 0.0) {
+        CGFloat wantH = needH;
         UIViewController *vc = MenuController(content);
         if (vc) {
             AdoptMenuController(vc);
