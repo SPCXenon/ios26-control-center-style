@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.53
+// IOS26CCStyle 0.4.54
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.53"
+#define XC_VERSION "0.4.54"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -3302,7 +3302,7 @@ static void WatchMenuCard(UIView *content) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIView *c = wc;
         if (!c || !objc_getAssociatedObject(c, kMenuOpenKey)) return;
-        BOOL gone = !c.window || c.hidden || c.alpha < 0.05 || c.bounds.size.width < 250.0 || c.bounds.size.height < 250.0 ||
+        BOOL gone = !c.window || c.hidden || c.alpha < 0.05 || c.bounds.size.width < 250.0 || c.bounds.size.height < 150.0 ||
                     c.superview.hidden || c.superview.alpha < 0.05;
         if (gone) { CloseMenuCard(c); return; }
         WatchMenuCard(c);
@@ -3572,7 +3572,7 @@ static void LayoutMenuContent(UIView *content) {
     UIWindow *win = content.window;
     CGSize ws = win ? win.bounds.size : CGSizeMake(10000.0, 10000.0);
     // a list card is a card: not a tile (142 x 64) and not the page
-    BOOL isCard = W0 >= 250.0 && H >= 250.0 && W0 <= ws.width - 12.0 && H <= ws.height * 0.85;
+    BOOL isCard = W0 >= 250.0 && H >= 150.0 && W0 <= ws.width - 12.0 && H <= ws.height * 0.85;
     XCMenuCardView *mc = objc_getAssociatedObject(content, kMenuCardKey);
     if (!isCard) {
         // a tile: remember where it is (the card comes out of it), and give the tile back what the card took
@@ -3978,7 +3978,7 @@ static void StyleMenuItem(UIView *item, BOOL entering) {
     if (!content) {   // no material next to it: the nearest ancestor that is the size of a card
         for (UIView *a = item.superview; a && ![a isKindOfClass:UIWindow.class]; a = a.superview) {
             CGSize z = a.bounds.size, wz = item.window.bounds.size;
-            if (z.width >= 250.0 && z.height >= 250.0 && z.width <= wz.width - 12.0 && z.height <= wz.height * 0.85 &&
+            if (z.width >= 250.0 && z.height >= 150.0 && z.width <= wz.width - 12.0 && z.height <= wz.height * 0.85 &&
                 (a.superview == nil || a.superview.bounds.size.width >= z.width)) { content = a; break; }
         }
         static int missing;
@@ -3996,7 +3996,7 @@ static void StyleMenuItem(UIView *item, BOOL entering) {
         CGSize cs = content.bounds.size, ws = item.window.bounds.size;
         if (cs.width > ws.width - 12.0 || cs.height > ws.height * 0.85) return;
         AdoptMenuContent(content);
-        if (cs.width < 250.0 || cs.height < 250.0) return;
+        if (cs.width < 250.0 || cs.height < 150.0) return;
     }
     static int traced;
     if (gDebugDump && traced < 6) {
