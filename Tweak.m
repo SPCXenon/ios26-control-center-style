@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.42
+// IOS26CCStyle 0.4.43
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.42"
+#define XC_VERSION "0.4.43"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -3288,16 +3288,29 @@ static CGFloat MenuWantHeight(id vc) {
     return n ? (CGFloat)n.doubleValue : 0.0;
 }
 
+// The controller's class stays what it is: a subclass made at run time has no bundle of its own, and the
+// status line ("On", "Not Connected") looks its text up in the bundle of its class, which then came back as the
+// raw key. The two methods are replaced on the class itself and the old ones are kept to call.
+static NSMutableDictionary<NSString *, NSValue *> *gVCOrig;
+
+static IMP VCOrigIMP(id self, SEL cmd) {
+    for (Class c = object_getClass(self); c; c = class_getSuperclass(c)) {
+        NSValue *v = gVCOrig[[NSString stringWithFormat:@"%p|%s", (void *)c, sel_getName(cmd)]];
+        if (v) return (IMP)v.pointerValue;
+    }
+    return NULL;
+}
+
 static void xcvc_setPCS(UIViewController *self, SEL _cmd, CGSize sz) {
-    Class sup = class_getSuperclass(object_getClass(self));
     CGFloat want = MenuWantHeight(self);
     if (want > 0.0 && sz.height > 100.0) sz.height = want;
-    ((void (*)(id, SEL, CGSize))class_getMethodImplementation(sup, _cmd))(self, _cmd, sz);
+    IMP o = VCOrigIMP(self, _cmd);
+    if (o) ((void (*)(id, SEL, CGSize))o)(self, _cmd, sz);
 }
 
 static CGFloat xcvc_expandedH(UIViewController *self, SEL _cmd) {
-    Class sup = class_getSuperclass(object_getClass(self));
-    CGFloat h = ((CGFloat (*)(id, SEL))class_getMethodImplementation(sup, _cmd))(self, _cmd);
+    IMP o = VCOrigIMP(self, _cmd);
+    CGFloat h = o ? ((CGFloat (*)(id, SEL))o)(self, _cmd) : 0.0;
     CGFloat want = MenuWantHeight(self);
     return want > 0.0 ? want : h;
 }
@@ -3333,19 +3346,23 @@ static void LogMenuController(UIViewController *vc) {
 }
 
 static void AdoptMenuController(UIViewController *vc) {
-    Class orig = object_getClass(vc);
-    if (orig != [vc class] || [NSStringFromClass(orig) hasPrefix:@"XCMenuVC_"]) return;   // swapped already, or observed
-    NSString *name = [@"XCMenuVC_" stringByAppendingString:NSStringFromClass(orig)];
-    Class sub = NSClassFromString(name);
-    if (!sub) {
-        sub = objc_allocateClassPair(orig, name.UTF8String, 0);
-        if (!sub) return;
-        class_addMethod(sub, @selector(setPreferredContentSize:), (IMP)xcvc_setPCS, "v@:{CGSize=dd}");
-        SEL eh = NSSelectorFromString(@"preferredExpandedContentHeight");
-        if ([vc respondsToSelector:eh]) class_addMethod(sub, eh, (IMP)xcvc_expandedH, "d@:");
-        objc_registerClassPair(sub);
+    Class c = object_getClass(vc);
+    if (c != [vc class]) return;   // observed (KVO) class: leave it alone
+    if (!gVCOrig) gVCOrig = [NSMutableDictionary dictionary];
+    NSString *mark = [NSString stringWithFormat:@"%p|adopted", (void *)c];
+    if (gVCOrig[mark]) return;
+    gVCOrig[mark] = [NSValue valueWithPointer:NULL];
+    struct { const char *sel; IMP imp; } list[2] = {
+        { "setPreferredContentSize:", (IMP)xcvc_setPCS },
+        { "preferredExpandedContentHeight", (IMP)xcvc_expandedH },
+    };
+    for (int i = 0; i < 2; i++) {
+        SEL sel = sel_registerName(list[i].sel);
+        Method m = class_getInstanceMethod(c, sel);
+        if (!m) continue;
+        gVCOrig[[NSString stringWithFormat:@"%p|%s", (void *)c, list[i].sel]] = [NSValue valueWithPointer:(void *)method_getImplementation(m)];
+        class_replaceMethod(c, sel, list[i].imp, method_getTypeEncoding(m));
     }
-    object_setClass(vc, sub);
 }
 
 static void SpringRect(CALayer *l, CGSize fs, CGPoint fp, CGSize ts, CGPoint tp, NSString *tag) {
