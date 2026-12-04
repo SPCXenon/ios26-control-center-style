@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.49
+// IOS26CCStyle 0.4.50
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.49"
+#define XC_VERSION "0.4.50"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -2750,7 +2750,17 @@ static void PressLog(NSString *line) {
 }
 
 // The view to scale for a touch that landed on `hit`, with the scale it presses to. nil: not a tile.
+// A touch inside an open list card is a touch on a row: the card and the panel around it do not squeeze.
+static BOOL InOpenMenuCard(UIView *hit) {
+    int n = 0;
+    for (UIView *a = hit; a && n < 14; a = a.superview, n++)
+        for (UIView *s in a.subviews)
+            if ([s isKindOfClass:XCMenuCardView.class] && !s.hidden && s.window) return YES;
+    return NO;
+}
+
 static UIView *PressTarget(UIView *hit, double *scale, BOOL *slider) {
+    if (InOpenMenuCard(hit)) return nil;
     static Class sliderCls, roundCls, buttonCls, templateCls;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -2856,9 +2866,10 @@ static void PressEvent(UIWindow *w, UIEvent *e) {
 }
 
 static void MenuNoteTouch(UIWindow *w, UIEvent *e);
+static void MenuRowTouch(UIWindow *w, UIEvent *e);
 static void (*orig_win_sendEvent)(UIWindow *, SEL, UIEvent *);
 static void new_win_sendEvent(UIWindow *self, SEL _cmd, UIEvent *e) {
-    if (e.type == UIEventTypeTouches) MenuNoteTouch(self, e);
+    if (e.type == UIEventTypeTouches) { MenuNoteTouch(self, e); MenuRowTouch(self, e); }
     if (MotionAllowed() && e.type == UIEventTypeTouches) PressEvent(self, e);
     orig_win_sendEvent(self, _cmd, e);
 }
@@ -3576,9 +3587,27 @@ static void LayoutMenuContent(UIView *content) {
     for (UIView *v = sc; v && v != content; v = v.superview) [chain addObject:v];
     list = chain.count ? chain.lastObject : nil;
     const CGFloat top = 12.0, footerH = 48.0, bottomPad = 6.0;
-    CGFloat footerY = footer ? H - footerH - bottomPad : H - bottomPad;
+    // the card is as high as its list needs (rows, the footer, a little air) from the first layout on, not the
+    // stock card's height, so it does not grow after it has opened; its top sits at the tile it came out of
+    CGFloat Hc = H, oy = 0.0;
+    for (UIView *st in sc.subviews) {
+        if (![st isKindOfClass:UIStackView.class]) continue;
+        NSInteger vis = 0;
+        CGFloat rh = 0.0;
+        for (UIView *a in ((UIStackView *)st).arrangedSubviews) {
+            if (a.hidden || a.bounds.size.height < 20.0) continue;
+            vis++;
+            if (rh < 1.0) rh = a.bounds.size.height;
+        }
+        CGFloat rows = MAX(vis, 2) * MAX(rh, 58.0);
+        CGFloat need = top + rows + 8.0 + (footer ? footerH + bottomPad : bottomPad);
+        Hc = MIN(H, MAX(190.0, MIN(MIN(504.0, ws.height * 0.62), ceil(need))));
+        break;
+    }
+    if (!CGRectIsNull(src)) oy = MAX(0.0, MIN(H - Hc, floor(CGRectGetMinY(src) - pwY - 6.0)));
+    CGFloat footerY = footer ? oy + Hc - footerH - bottomPad : oy + Hc - bottomPad;
     for (UIView *t in thin) {
-        BOOL header = t.frame.origin.y < H * 0.5;
+        BOOL header = t.frame.origin.y < H * 0.5 && !(t.frame.origin.y >= oy + Hc * 0.5);
         if (header) { MenuHide(content, t); continue; }
         t.hidden = NO;
         t.layer.filters = nil;
@@ -3591,7 +3620,7 @@ static void LayoutMenuContent(UIView *content) {
     if (footer && !CGRectEqualToRect(footer.frame, CGRectMake(x0, footerY, W, footerH))) footer.frame = CGRectMake(x0, footerY, W, footerH);
     if (list) {
         if (list.hidden) list.hidden = NO;
-        CGRect lf = CGRectMake(x0, top, W, MAX(0.0, footerY - 0.5 - top));
+        CGRect lf = CGRectMake(x0, oy + top, W, MAX(0.0, footerY - 0.5 - (oy + top)));
         if (!CGRectEqualToRect(list.frame, lf)) list.frame = lf;
         for (NSInteger i = (NSInteger)chain.count - 2; i >= 0; i--) {   // every holder below the list fills its parent
             UIView *v = chain[(NSUInteger)i];
@@ -3636,7 +3665,7 @@ static void LayoutMenuContent(UIView *content) {
 
     // the height the list needs: the card follows it, up to what fits under the header
     if (rowCount >= 0) {
-        CGFloat rows = rowCount > 0 ? rowCount * rowH : 2.0 * rowH;
+        CGFloat rows = (rowCount > 0 ? rowCount : 2) * MAX(rowH, 58.0);
         CGFloat wantH = top + rows + 8.0 + (footer ? footerH + bottomPad : bottomPad);
         wantH = MAX(190.0, MIN(MIN(504.0, ws.height * 0.62), ceil(wantH)));
         UIViewController *vc = MenuController(content);
@@ -3654,7 +3683,7 @@ static void LayoutMenuContent(UIView *content) {
 
     // the card's own glass, under the content
     const CGFloat r = 28.0;
-    CGRect cr = CGRectMake(x0, 0.0, W, H);
+    CGRect cr = CGRectMake(x0, oy, W, Hc);
     BOOL dark = IsDarkUI(panel);
     if (gGlass > 0.001) {
         if (!mc) {
@@ -3760,6 +3789,106 @@ static void MenuNoteTouch(UIWindow *w, UIEvent *e) {
             SnapshotPageAlphas(w, 0, &budget);
         }
         return;
+    }
+}
+
+
+// A row of the list answers the finger: a soft light under it while it is down, and, once it is let go on a
+// device that is not connected, the loading circle at its end while the connection is made.
+static const void *kRowLitKey = &kRowLitKey;
+static const void *kRowSpinKey = &kRowSpinKey;
+
+static UIView *MenuItemFor(UIView *hit) {
+    int n = 0;
+    for (UIView *a = hit; a && n < 8; a = a.superview, n++)
+        if ([NSStringFromClass(a.class) isEqualToString:@"CCUIMenuModuleItemView"]) return a;
+    return nil;
+}
+
+static void RowLight(UIView *item, BOOL on) {
+    UIView *l = objc_getAssociatedObject(item, kRowLitKey);
+    if (!l && on) {
+        l = [UIView new];
+        l.userInteractionEnabled = NO;
+        l.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.16];
+        l.layer.cornerCurve = kCACornerCurveContinuous;
+        l.alpha = 0.0;
+        [item insertSubview:l atIndex:0];
+        objc_setAssociatedObject(item, kRowLitKey, l, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (!l) return;
+    if (on) {
+        l.frame = CGRectInset(item.bounds, 8.0, 2.0);
+        l.layer.cornerRadius = l.bounds.size.height / 2.0;
+    }
+    [UIView animateWithDuration:on ? 0.08 : 0.3 delay:0.0 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{ l.alpha = on ? 1.0 : 0.0; } completion:nil];
+}
+
+static BOOL RowConnected(UIView *item) {
+    for (UIView *s in item.subviews) {
+        if (![NSStringFromClass(s.class) isEqualToString:@"BSUIEmojiLabelView"]) continue;
+        for (UIView *l in s.subviews) {
+            if (![l isKindOfClass:UILabel.class]) continue;
+            NSString *t = ((UILabel *)l).text;
+            if ([t isEqualToString:@"Connected"] || [t isEqualToString:@"On"]) return YES;
+        }
+    }
+    return NO;
+}
+
+static void RowSpinner(UIView *item) {
+    UIActivityIndicatorView *old = objc_getAssociatedObject(item, kRowSpinKey);
+    if (old) return;
+    UIActivityIndicatorView *sp = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    sp.color = [UIColor whiteColor];
+    sp.userInteractionEnabled = NO;
+    sp.center = CGPointMake(item.bounds.size.width - 30.0, item.bounds.size.height / 2.0);
+    sp.alpha = 0.0;
+    [item addSubview:sp];
+    [sp startAnimating];
+    objc_setAssociatedObject(item, kRowSpinKey, sp, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [UIView animateWithDuration:0.15 animations:^{ sp.alpha = 1.0; }];
+    __weak UIView *wi = item;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(7.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *i = wi;
+        if (!i) return;
+        UIActivityIndicatorView *s2 = objc_getAssociatedObject(i, kRowSpinKey);
+        objc_setAssociatedObject(i, kRowSpinKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [UIView animateWithDuration:0.2 animations:^{ s2.alpha = 0.0; } completion:^(BOOL f) { [s2 removeFromSuperview]; }];
+    });
+}
+
+static NSMapTable<UITouch *, UIView *> *gRowTouches;
+
+static void MenuRowTouch(UIWindow *w, UIEvent *e) {
+    if (!gEnabled || !gStyleMenus) return;
+    if (!gRowTouches) gRowTouches = [NSMapTable weakToWeakObjectsMapTable];
+    for (UITouch *t in [e touchesForWindow:w]) {
+        if (t.phase == UITouchPhaseBegan) {
+            UIView *hit = t.view ?: [w hitTest:[t locationInView:w] withEvent:e];
+            UIView *item = MenuItemFor(hit);
+            if (!item || !InOpenMenuCard(item)) continue;
+            [gRowTouches setObject:item forKey:t];
+            RowLight(item, YES);
+        } else if (t.phase == UITouchPhaseEnded || t.phase == UITouchPhaseCancelled) {
+            UIView *item = [gRowTouches objectForKey:t];
+            if (!item) continue;
+            [gRowTouches removeObjectForKey:t];
+            RowLight(item, NO);
+            if (t.phase != UITouchPhaseEnded || item.superview == nil) continue;
+            CGPoint p = [t locationInView:item];
+            if (!CGRectContainsPoint(item.bounds, p) || RowConnected(item)) continue;
+            UIView *holder = item.superview;
+            if (![holder isKindOfClass:UIStackView.class]) continue;   // the footer opens settings: no circle
+            __weak UIView *wi = item;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                UIView *i = wi;
+                if (!i || !i.window) return;
+                for (UIView *s in i.subviews) if ([s isKindOfClass:UIActivityIndicatorView.class] && !s.hidden && ((UIActivityIndicatorView *)s).isAnimating) return;   // the stock circle is there
+                RowSpinner(i);
+            });
+        }
     }
 }
 
