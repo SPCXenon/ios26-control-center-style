@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.41
+// IOS26CCStyle 0.4.42
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.41"
+#define XC_VERSION "0.4.42"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -38,7 +38,7 @@ static BOOL    gStyleModules, gStyleButtons, gStyleSliders, gStyleMenus;
 static CGFloat gMaxRadius;     // corner radius cap for modules (pt)
 static CGFloat gMaxRadiusBig;  // the same for the big square tiles (2 x 2)
 static CGFloat gRim, gRimWidth;// rim light intensity 0…1, stroke width pt
-static NSInteger gSpecStyle;   // 0 = iOS 26 (lit corners), 1 = metallic (hairline along the top and bottom, hot corners)
+static NSInteger gSpecStyle;   // 0 = iOS 26 (lit corners), 1 = iOS 27 (hairline along the top and bottom, hot corners)
 static CGFloat gSpecLen;       // how far the specular highlight runs around the outline 0…1
 static CGFloat gSheen, gTint;  // top sheen alpha, extra fill tint alpha
 // iOS 27-style master slider: 0 = ultra clear … 1 = fully tinted (default 0.5)
@@ -739,24 +739,32 @@ static UIImage *EdgeImage(CGFloat cap, CGFloat radius, BOOL dark, CGFloat scale)
             }
         }
         if (gRim > 0.001 && gSpecStyle == 1) {
-            // metallic, after the iOS 26 dock close-up: a crisp bright hairline that is white-hot in the top-left
-            // and bottom-right corners and dies away along the edges as far as "Specular length" says (a faint
-            // line all the way round, small glints in the other two corners), a soft bevel behind it and a thin
-            // dark line just inside
+            // iOS 27, after the dock close-up: a crisp hairline along the top and bottom edge, white-hot in all
+            // four corners, cool on top and warm below, with a soft bevel behind it and a thin dark line inside.
+            // "Specular length" decides how far along the edges it carries: at the bottom of the slider only the
+            // corners are lit, at the top the line runs all the way round
             CGFloat m = MIN(1.0, rimE * 1.5);
+            CGFloat L = pow(MAX(0.0, MIN(1.0, gSpecLen)), 1.4);
+            CGFloat edge = 0.04 + 0.96 * L;          // how much of the hairline is left along the straight run
             const CGFloat bw[3] = { 1.6, 3.2, 5.0 };
             const CGFloat ba[3] = { 0.16, 0.10, 0.06 };
+            CGFloat sideFade = MAX(2.0, MIN(radius * 1.2, size.height / 2.0 - 1.0));
             for (int i = 0; i < 3; i++)
-                StrokeDiag(c, size, radius, rimInset, bw[i], RimUI(ba[i] * m), RimUI(0.0), RimUI(0.0), RimUI(ba[i] * m * 0.7), specFade);
-            StrokeDiag(c, size, radius, rimInset + gRimWidth + 0.3, 0.8, [UIColor colorWithWhite:0.0 alpha:MIN(0.30, 0.28 * m)],
+                StrokeEnds(c, size, radius, rimInset, bw[i], RimUI(ba[i] * m * edge), RimUI(ba[i] * m * 0.2 * edge),
+                           RimUI(ba[i] * m * 0.2 * edge), RimUI(ba[i] * m * edge), NO, sideFade);
+            StrokeEnds(c, size, radius, rimInset + gRimWidth + 0.3, 0.8, [UIColor colorWithWhite:0.0 alpha:MIN(0.30, 0.28 * m * edge)],
                        [UIColor colorWithWhite:0.0 alpha:0.0], [UIColor colorWithWhite:0.0 alpha:0.0],
-                       [UIColor colorWithWhite:0.0 alpha:MIN(0.26, 0.24 * m)], specFade * 0.9);
-            StrokeDiag(c, size, radius, rimInset, gRimWidth * 1.15, RimUID(0.95 * m * pk, -1), RimUI(0.14 * m * pk),
-                       RimUI(0.14 * m * pk), RimUID(0.85 * m * pk, 1), specFade);
+                       [UIColor colorWithWhite:0.0 alpha:MIN(0.26, 0.24 * m * edge)], NO, sideFade);
+            StrokeEnds(c, size, radius, rimInset, gRimWidth * 1.15, RimUID(0.92 * m * pk * edge, -1), RimUI(0.10 * m * pk * edge),
+                       RimUI(0.10 * m * pk * edge), RimUID(0.88 * m * pk * edge, 1), NO, sideFade);
+            // the corners: hot glints that always reach specFade along the edges
+            StrokeDiag(c, size, radius, rimInset, gRimWidth * 1.3, RimUI(0.90 * m * pk), RimUI(0.0), RimUI(0.0),
+                       RimUI(0.80 * m * pk), specFade);
             CGContextSaveGState(c);
             CGContextTranslateCTM(c, size.width, 0.0);
             CGContextScaleCTM(c, -1.0, 1.0);
-            StrokeDiag(c, size, radius, rimInset, gRimWidth, RimUI(0.38 * m * pk), RimUI(0.0), RimUI(0.0), RimUI(0.30 * m * pk), specFade * 0.6);
+            StrokeDiag(c, size, radius, rimInset, gRimWidth * 1.3, RimUI(0.70 * m * pk), RimUI(0.0), RimUI(0.0),
+                       RimUI(0.60 * m * pk), specFade);
             CGContextRestoreGState(c);
             if (gDisp > 0.01) {
                 CGFloat da = MIN(0.45, 0.45 * gDisp * (0.5 + rimE));
@@ -3194,6 +3202,48 @@ static void MenuLog(NSString *line) {
 static const void *kMenuSrcKey  = &kMenuSrcKey;    // on the card's content view: where the tile is (window coordinates)
 static const void *kMenuCardKey = &kMenuCardKey;   // on the card's content view: its XCMenuCardView
 static const void *kMenuOpenKey = &kMenuOpenKey;   // set while the card is up
+static const void *kMenuHiddenKey = &kMenuHiddenKey; // on the content view: the views the card hid (given back when it closes)
+
+static void MenuHide(UIView *content, UIView *v) {
+    if (v.hidden) return;
+    v.hidden = YES;
+    NSHashTable *t = objc_getAssociatedObject(content, kMenuHiddenKey);
+    if (!t) { t = [NSHashTable weakObjectsHashTable]; objc_setAssociatedObject(content, kMenuHiddenKey, t, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    [t addObject:v];
+}
+
+// The card is gone (the content is a tile again, or off screen): the tile gets back its glyph, its label and
+// whatever else the card hid, and the card's own glass goes.
+static void CloseMenuCard(UIView *content) {
+    if (!objc_getAssociatedObject(content, kMenuOpenKey)) return;
+    objc_setAssociatedObject(content, kMenuOpenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSHashTable *t = objc_getAssociatedObject(content, kMenuHiddenKey);
+    for (UIView *v in t.allObjects) v.hidden = NO;
+    [t removeAllObjects];
+    UIView *panel = content.superview;
+    for (UIView *v in panel.subviews) {
+        if (![NSStringFromClass(v.class) isEqualToString:@"CCUIControlTemplateView"]) continue;
+        v.layer.opacity = 1.0;
+        v.userInteractionEnabled = YES;
+    }
+    XCMenuCardView *mc = objc_getAssociatedObject(content, kMenuCardKey);
+    if (mc) mc.hidden = YES;
+    HideInnerGlass(panel, nil, NO, 0);
+    [content setNeedsLayout];
+}
+
+// The stock close does not always lay the content out again: watch for it going away.
+static void WatchMenuCard(UIView *content) {
+    __weak UIView *wc = content;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *c = wc;
+        if (!c || !objc_getAssociatedObject(c, kMenuOpenKey)) return;
+        BOOL gone = !c.window || c.hidden || c.alpha < 0.05 || c.bounds.size.width < 250.0 || c.bounds.size.height < 250.0 ||
+                    c.superview.hidden || c.superview.alpha < 0.05;
+        if (gone) { CloseMenuCard(c); return; }
+        WatchMenuCard(c);
+    });
+}
 
 // While a list is up the rest of Control Center stays where it was (the reference keeps the tiles, the header
 // and the side buttons behind the card); the stock expansion fades them out. What was fully visible when the
@@ -3354,14 +3404,7 @@ static void LayoutMenuContent(UIView *content) {
         if (win && W0 > 20.0 && H > 20.0 && W0 < 250.0)
             objc_setAssociatedObject(content, kMenuSrcKey, [NSValue valueWithCGRect:[content convertRect:content.bounds toView:nil]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (mc && !mc.hidden) mc.hidden = YES;
-        if (objc_getAssociatedObject(content, kMenuOpenKey)) {
-            objc_setAssociatedObject(content, kMenuOpenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            for (UIView *t in panel.subviews) {
-                if (![NSStringFromClass(t.class) isEqualToString:@"CCUIControlTemplateView"]) continue;
-                t.layer.opacity = 1.0;
-                t.userInteractionEnabled = YES;
-            }
-        }
+        CloseMenuCard(content);
         return;
     }
 
@@ -3408,7 +3451,7 @@ static void LayoutMenuContent(UIView *content) {
     CGFloat footerY = footer ? H - footerH - bottomPad : H - bottomPad;
     for (UIView *t in thin) {
         BOOL header = t.frame.origin.y < H * 0.5;
-        if (header) { t.hidden = YES; continue; }
+        if (header) { MenuHide(content, t); continue; }
         t.hidden = NO;
         CGRect tf = CGRectMake(x0, footerY - 0.5, W, t.bounds.size.height);
         if (!CGRectEqualToRect(t.frame, tf)) t.frame = tf;
@@ -3439,7 +3482,7 @@ static void LayoutMenuContent(UIView *content) {
         for (UIView *v in chain) if (v != sc) [holders addObject:v];
         for (UIView *h in holders) for (UIView *s in h.subviews) {
             if ([chain containsObject:s] || s == footer || [thin containsObject:s] || [s isKindOfClass:UIActivityIndicatorView.class]) continue;
-            if (!s.hidden) s.hidden = YES;
+            MenuHide(content, s);
         }
     }
     static int dumped;
@@ -3523,6 +3566,7 @@ static void LayoutMenuContent(UIView *content) {
         }
         if (!objc_getAssociatedObject(content, kMenuOpenKey)) {
             objc_setAssociatedObject(content, kMenuOpenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            WatchMenuCard(content);
             __weak UIView *wc = content, *wp = panel;
             for (NSNumber *d in @[@0.0, @0.06, @0.2, @0.45, @0.9, @1.5]) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
