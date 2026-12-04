@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.44
+// IOS26CCStyle 0.4.45
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.44"
+#define XC_VERSION "0.4.45"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -836,8 +836,30 @@ static BOOL SameShapeAncestorDecorated(UIView *v, CGRect b) {
 // A slider, or a tile that carries a glass of its own, draws its own rim whatever sits above it.
 static BOOL OwnsItsLook(UIView *v);
 static BOOL MenuCardActiveIn(UIView *v);
+
+// While a list card is up, the stock panel it sits in (the module's wrapper, its tile glass, its rim and shadow,
+// and the container one level above) draws nothing of its own: the card is the only shape. The panel is
+// written down when the card opens and forgotten when it closes.
+static NSHashTable<UIView *> *gMenuPanels;   // weak
+static BOOL MenuPanelClaims(UIView *v) {
+    for (UIView *p in gMenuPanels.allObjects) {
+        if (!p.window) continue;
+        if (v == p) return YES;
+        if ([v isDescendantOfView:p]) {
+            for (UIView *a = v; a && a != p; a = a.superview) {
+                NSString *n = NSStringFromClass(object_getClass(a));
+                if ([n isEqualToString:@"XCMenuCardView"] || [n isEqualToString:@"XCMenuContentView"]) return NO;
+            }
+            return YES;
+        }
+        UIView *up = p.superview;
+        if (up && (v == up || v == up.superview)) return YES;
+    }
+    return NO;
+}
+
 static void ApplyDecor(UIView *v, CGRect b, CGFloat radius) {
-    if (![NSStringFromClass(v.class) isEqualToString:@"XCMenuCardView"] && MenuCardActiveIn(v)) { HideDecor(v); return; }   // the stock card's outline: the list card has its own
+    if (![NSStringFromClass(v.class) isEqualToString:@"XCMenuCardView"] && (MenuCardActiveIn(v) || MenuPanelClaims(v))) { HideDecor(v); return; }   // the stock card's outline: the list card has its own
     if (!OwnsItsLook(v) && SameShapeAncestorDecorated(v, b)) { HideDecor(v); return; }
     BOOL dark = IsDarkUI(v);
     CGFloat shortSide = MIN(b.size.width, b.size.height);
@@ -3235,6 +3257,9 @@ static void CloseMenuCard(UIView *content) {
     XCMenuCardView *mc = objc_getAssociatedObject(content, kMenuCardKey);
     if (mc) mc.hidden = YES;
     HideInnerGlass(panel, nil, NO, 0);
+    if (panel) [gMenuPanels removeObject:panel];
+    [panel setNeedsLayout];
+    [panel.superview setNeedsLayout];
     [content setNeedsLayout];
 }
 
@@ -3580,6 +3605,10 @@ static void LayoutMenuContent(UIView *content) {
             [g attachFilter];
         }
         ApplyDecor(mc, mc.bounds, r);
+        if (!gMenuPanels) gMenuPanels = [NSHashTable weakObjectsHashTable];
+        [gMenuPanels addObject:panel];
+        HideDecor(panel);
+        if (panel.superview) HideDecor(panel.superview);
         HideInnerGlass(panel, nil, YES, 0);
         // the stock card: its material and the tile's fill, glyph and rim stay out of sight while the list is up
         for (UIView *t in panel.subviews) {
