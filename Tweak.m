@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.52
+// IOS26CCStyle 0.4.53
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.52"
+#define XC_VERSION "0.4.53"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -3383,7 +3383,7 @@ static CGFloat xcvc_expandedH(UIViewController *self, SEL _cmd) {
 static CGFloat xcvc_rowH(UIViewController *self, SEL _cmd) {
     IMP o = VCOrigIMP(self, _cmd);
     CGFloat h = o ? ((CGFloat (*)(id, SEL))o)(self, _cmd) : 44.0;
-    return MenuWantHeight(self) > 0.0 ? MAX(h, 58.0) : h;
+    return MenuWantHeight(self) > 0.0 ? 58.0 : h;
 }
 
 static UIViewController *MenuController(UIView *content) {
@@ -3549,6 +3549,22 @@ static void RegisterGlassView(XCGlassView *g) {
     }
 }
 
+static const void *kRowTextKey = &kRowTextKey;   // on a row: whether it showed a name when last looked at
+
+// A row of the list that has a name. The stock list keeps empty rows around (a card of six rows for two
+// devices), and the card is as high as the rows that say something.
+static BOOL MenuRowHasText(UIView *item) {
+    for (UIView *s in item.subviews) {
+        if (![NSStringFromClass(s.class) isEqualToString:@"BSUIEmojiLabelView"]) continue;
+        for (UIView *l in s.subviews) {
+            if (![l isKindOfClass:UILabel.class]) continue;
+            NSString *t = ((UILabel *)l).text;
+            if (t.length > 0 && ![t isEqualToString:@"(null)"]) return YES;
+        }
+    }
+    return NO;
+}
+
 static void LayoutMenuContent(UIView *content) {
     if (!gEnabled || !gStyleMenus) return;
     UIView *panel = content.superview;
@@ -3615,7 +3631,7 @@ static void LayoutMenuContent(UIView *content) {
         for (NSUInteger i = 0; i < q.count && i < 120; i++) {
             for (UIView *a in q[i].subviews) {
                 if ([NSStringFromClass(a.class) isEqualToString:@"CCUIMenuModuleItemView"]) {
-                    if (!a.hidden && a.bounds.size.height >= 20.0) { vis++; if (rh < 1.0) rh = a.bounds.size.height; }
+                    if (!a.hidden && a.bounds.size.height >= 20.0 && MenuRowHasText(a)) { vis++; if (rh < 1.0) rh = a.bounds.size.height; }
                     continue;
                 }
                 [q addObject:a];
@@ -3640,6 +3656,7 @@ static void LayoutMenuContent(UIView *content) {
         if (!CGRectEqualToRect(t.frame, tf)) t.frame = tf;
     }
     if (footer && !CGRectEqualToRect(footer.frame, CGRectMake(x0, footerY, W, footerH))) footer.frame = CGRectMake(x0, footerY, W, footerH);
+    if (footer) { if (footer.hidden) footer.hidden = NO; if (footer.alpha < 1.0) footer.alpha = 1.0; }   // the stock card keeps its settings row hidden until it is full size
     if (list) {
         if (list.hidden) list.hidden = NO;
         CGRect lf = CGRectMake(x0, oy + top, W, MAX(0.0, footerY - 0.5 - (oy + top)));
@@ -4035,6 +4052,14 @@ static void StyleMenuItem(UIView *item, BOOL entering) {
     }
     // after the reference: no line between the rows, only the one above the footer (laid out with the card)
     for (UIView *sp in seps) sp.hidden = YES;
+    if (content && !footer) {   // a row that gets its name later changes the height of the card
+        NSNumber *prev = objc_getAssociatedObject(item, kRowTextKey);
+        BOOL has = MenuRowHasText(item);
+        if (!prev || prev.boolValue != has) {
+            objc_setAssociatedObject(item, kRowTextKey, @(has), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [content setNeedsLayout];
+        }
+    }
     if (entering) AnimateMenuRow(item);
 }
 

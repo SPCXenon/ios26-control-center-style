@@ -934,7 +934,7 @@
 			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>label</key>
-			<string>Copy logs (each log its own file)</string>
+			<string>Copy logs (one file)</string>
 		</dict>
 		<dict>
 			<key>action</key>

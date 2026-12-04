@@ -265,23 +265,20 @@ static BOOL RunTool(NSArray<NSString *> *paths, NSArray<NSString *> *args) {
         [self alertTitle:@"Could not write the logs" message:dir];
         return;
     }
-    NSMutableArray<NSURL *> *urls = [NSMutableArray array];
-    NSString *fp = [LGFingerprint() stringByAppendingString:@"\n"];
-    NSMutableString *combined = [NSMutableString stringWithString:fp];   // also on the pasteboard, so a paste is never a stale one
-    NSString *fpPath = [dir stringByAppendingPathComponent:@"fingerprint.txt"];
-    if ([fp writeToFile:fpPath atomically:YES encoding:NSUTF8StringEncoding error:NULL]) [urls addObject:[NSURL fileURLWithPath:fpPath]];
+    // every log in one text file, the fingerprint first
+    NSMutableString *combined = [NSMutableString stringWithString:[LGFingerprint() stringByAppendingString:@"\n"]];
     for (NSArray<NSString *> *entry in LGLogEntries()) {
         NSString *text = [NSString stringWithContentsOfFile:LGLogFile(entry[1]) encoding:NSUTF8StringEncoding error:NULL];
         if (!text.length) continue;
-        if (text.length > 300000) text = [@"...\n" stringByAppendingString:[text substringFromIndex:text.length - 300000]];
-        NSString *name = entry[1].lastPathComponent;
-        if (!name.pathExtension.length) name = [name stringByAppendingString:@".txt"];
-        NSString *path = [dir stringByAppendingPathComponent:name];
-        if ([text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL]) [urls addObject:[NSURL fileURLWithPath:path]];
-        NSString *part = text.length > 60000 ? [@"...\n" stringByAppendingString:[text substringFromIndex:text.length - 60000]] : text;
-        [combined appendFormat:@"\n===== %@ =====\n%@\n", entry[0], part];
+        if (text.length > 120000) text = [@"...\n" stringByAppendingString:[text substringFromIndex:text.length - 120000]];
+        [combined appendFormat:@"\n===== %@ (%@) =====\n%@\n", entry[0], entry[1], text];
     }
-    UIPasteboard.generalPasteboard.string = combined;
+    NSString *path = [dir stringByAppendingPathComponent:@"IOS26CCStyle-logs.txt"];
+    if (![combined writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL]) {
+        [self alertTitle:@"Could not write the logs" message:path];
+        return;
+    }
+    NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithObject:[NSURL fileURLWithPath:path]];
     UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:urls applicationActivities:nil];
     share.popoverPresentationController.sourceView = self.view;
     share.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds),
