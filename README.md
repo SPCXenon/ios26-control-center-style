@@ -1,4 +1,4 @@
-# iOS 26 Control Center Style 0.4.45
+# iOS 26 Control Center Style 0.4.46
 
 Liquid Glass look for the iOS 18 Control Center. Rootless · arm64e · SpringBoard only (iPhone XS, iOS 18.5, Dopamine).
 
@@ -78,7 +78,7 @@ not depend on what upstream did today), runs the linter, runs the host logic tes
 (`tests/test_logic.c` against `common/LGLogic.h`), builds the package, and fails if the package has a
 double `/var/jb` prefix or lacks the prefs bundle. Pushing a `v*` tag attaches the `.deb` to a GitHub
 release, which is the only copy that outlives the artifact window.
-Download the `IOS26CCStyle-rootless-deb-v0.4.45` artifact, extract the `.deb`, install with Sileo/Filza, and respring.
+Download the `IOS26CCStyle-rootless-deb-v0.4.46` artifact, extract the `.deb`, install with Sileo/Filza, and respring.
 
 ## Refraction glass (backboardd)
 `backboardd/` is a second tweak injected into `backboardd` that registers a Metal render pass in the render

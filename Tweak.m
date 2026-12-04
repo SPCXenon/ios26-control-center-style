@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.45
+// IOS26CCStyle 0.4.46
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.45"
+#define XC_VERSION "0.4.46"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -848,7 +848,7 @@ static BOOL MenuPanelClaims(UIView *v) {
         if ([v isDescendantOfView:p]) {
             for (UIView *a = v; a && a != p; a = a.superview) {
                 NSString *n = NSStringFromClass(object_getClass(a));
-                if ([n isEqualToString:@"XCMenuCardView"] || [n isEqualToString:@"XCMenuContentView"]) return NO;
+                if ([n isEqualToString:@"XCMenuCardView"]) return NO;
             }
             return YES;
         }
@@ -3601,7 +3601,8 @@ static void LayoutMenuContent(UIView *content) {
             g.layer.masksToBounds = YES;
             g.glassRadius = r;
             g.glassDark = dark;
-            g.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.01 + 0.05 * gGlass];
+            // a menu is frosted, not clear: what is behind it (the tiles) shows only as a soft tone, never as shapes
+            g.backgroundColor = dark ? [UIColor colorWithWhite:0.10 alpha:0.50] : [UIColor colorWithWhite:0.96 alpha:0.50];
             [g attachFilter];
         }
         ApplyDecor(mc, mc.bounds, r);
@@ -3610,6 +3611,14 @@ static void LayoutMenuContent(UIView *content) {
         HideDecor(panel);
         if (panel.superview) HideDecor(panel.superview);
         HideInnerGlass(panel, nil, YES, 0);
+        {   // nothing inside the list draws a rim or a glass either: the one rounded shape is the card
+            NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:content];
+            for (NSUInteger i = 0; i < q.count && i < 160; i++) {
+                UIView *v = q[i];
+                if (v != content) HideDecor(v);
+                [q addObjectsFromArray:v.subviews];
+            }
+        }
         // the stock card: its material and the tile's fill, glyph and rim stay out of sight while the list is up
         for (UIView *t in panel.subviews) {
             if (t == mc || t == content) continue;
@@ -3748,12 +3757,13 @@ static void StyleMenuItem(UIView *item, BOOL entering) {
     BOOL footer = item.superview == content;
     if (footer && content) LayoutMenuContent(content);   // the controller may lay the card out after the card view did: once more after the settings row
     NSMutableArray<UIView *> *labs = [NSMutableArray array];
+    NSMutableArray<UIView *> *seps = [NSMutableArray array];
     BOOL icon = NO;
     for (UIView *s in item.subviews) {
         NSString *n = NSStringFromClass(s.class);
         if ([n isEqualToString:@"BSUIEmojiLabelView"]) { [labs addObject:s]; continue; }
         if ([s isKindOfClass:UIImageView.class] && !s.hidden && s.alpha > 0.05) { icon = YES; continue; }
-        if (s.bounds.size.height < 1.5) { s.hidden = YES; continue; }                              // the row separators
+        if (s.bounds.size.height < 1.5) { [seps addObject:s]; continue; }                         // the row separators
         if (s.bounds.size.height > 20.0 && s.bounds.size.width >= b.width - 1.0) {                // the press highlight
             CGRect hf = CGRectInset(item.bounds, 8.0, 2.0);
             if (!CGRectEqualToRect(s.frame, hf)) s.frame = hf;
@@ -3772,6 +3782,36 @@ static void StyleMenuItem(UIView *item, BOOL entering) {
         title.frame = CGRectMake(x, y0, w, th);
         if (sub) sub.frame = CGRectMake(x, y0 + th + 2.0, w, sh);
         if (footer) for (UIView *l in title.subviews) if ([l isKindOfClass:UILabel.class]) ((UILabel *)l).textAlignment = NSTextAlignmentLeft;
+    }
+    // the line between two rows: under every row that has a device in it except the last one
+    BOOL showSep = NO;
+    if ([item.superview isKindOfClass:UIStackView.class] && labs.count) {
+        UIStackView *st = (UIStackView *)item.superview;
+        NSInteger mine = (NSInteger)[st.arrangedSubviews indexOfObject:item], lastFull = -1;
+        for (NSUInteger i = 0; i < st.arrangedSubviews.count; i++) {
+            UIView *row = st.arrangedSubviews[i];
+            NSString *t = nil;
+            for (UIView *c in row.subviews) {
+                if (![NSStringFromClass(c.class) isEqualToString:@"BSUIEmojiLabelView"]) continue;
+                for (UIView *l in c.subviews) if ([l isKindOfClass:UILabel.class]) t = ((UILabel *)l).text;
+                break;
+            }
+            if ([t stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].length) lastFull = (NSInteger)i;
+        }
+        NSString *mt = nil;
+        for (UIView *l in labs[0].subviews) if ([l isKindOfClass:UILabel.class]) mt = ((UILabel *)l).text;
+        showSep = mine >= 0 && mine < lastFull && [mt stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].length > 0;
+    }
+    for (UIView *sp in seps) {
+        sp.hidden = !showSep;
+        if (!showSep) continue;
+        CGFloat px = 1.0 / MAX(1.0, item.window.screen.scale);
+        sp.layer.filters = nil;
+        sp.layer.compositingFilter = nil;
+        sp.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.20];
+        sp.alpha = 1.0;
+        CGRect sf = CGRectMake(28.0, b.height - px, MAX(0.0, b.width - 28.0 - 20.0), px);
+        if (!CGRectEqualToRect(sp.frame, sf)) sp.frame = sf;
     }
     if (entering) AnimateMenuRow(item);
 }
