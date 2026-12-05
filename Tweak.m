@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.55
+// IOS26CCStyle 0.4.56
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.55"
+#define XC_VERSION "0.4.56"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -3702,18 +3702,28 @@ static void LayoutMenuContent(UIView *content) {
     }
 
     // the height the list needs: the card follows it, up to what fits under the header
+    // (never shorter than the stock module: when the module itself shrinks the system moves and re-lays it out
+    // while it opens; the card is as high as its list inside the stock height)
     if (needH > 0.0) {
-        CGFloat wantH = needH;
         UIViewController *vc = MenuController(content);
         if (vc) {
             AdoptMenuController(vc);
             LogMenuController(vc);
+            CGSize pcs = vc.preferredContentSize;
+            CGFloat wantH = MAX(needH, pcs.height);
             NSNumber *cur = objc_getAssociatedObject(vc, kMenuWantHKey);
             if (!cur || fabs(cur.doubleValue - wantH) > 1.0) {
                 objc_setAssociatedObject(vc, kMenuWantHKey, @(wantH), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                CGSize pcs = vc.preferredContentSize;
-                vc.preferredContentSize = CGSizeMake(pcs.width > 1.0 ? pcs.width : W0, wantH);
+                if (fabs(pcs.height - wantH) > 1.0) vc.preferredContentSize = CGSizeMake(pcs.width > 1.0 ? pcs.width : W0, wantH);
             }
+        }
+    }
+    {   // what the card did, for the log
+        static int laid;
+        if (laid < 12) {
+            laid++;
+            MenuLog([NSString stringWithFormat:@"card layout #%d content=%@ H=%.1f need=%.1f Hc=%.1f oy=%.1f src=%@ mcHidden=%d\n", laid,
+                     NSStringFromCGSize(content.bounds.size), H, needH, Hc, oy, NSStringFromCGRect(CGRectIsNull(src) ? CGRectZero : src), mc ? mc.hidden : -1]);
         }
     }
 
