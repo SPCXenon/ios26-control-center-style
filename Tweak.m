@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.56
+// IOS26CCStyle 0.4.57
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.56"
+#define XC_VERSION "0.4.57"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -3256,6 +3256,8 @@ static void MenuHide(UIView *content, UIView *v) {
 static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc);
 
 static CFTimeInterval MenuMorphTime(void);
+static const void *kMenuClosingUntilKey = &kMenuClosingUntilKey;   // on the content: layouts are left alone until then
+static const void *kMenuClosingKey = &kMenuClosingKey;             // on the card: it is on its way back into the tile
 
 static void CloseMenuCard(UIView *content) {
     if (!objc_getAssociatedObject(content, kMenuOpenKey)) return;
@@ -3285,6 +3287,7 @@ static void CloseMenuCard(UIView *content) {
         // the card goes back into its tile first; the stock card (the page-sized flash of the expanded module) and the
         // tile's glyph stay out of sight until it has arrived
         AnimateMenuCardClose(content, mc);
+        objc_setAssociatedObject(content, kMenuClosingUntilKey, @(CACurrentMediaTime() + MenuMorphTime() + 0.1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         CABasicAnimation *o = [CABasicAnimation animationWithKeyPath:@"opacity"];
         o.fromValue = @1.0; o.toValue = @0.0; o.duration = 0.1;
         o.fillMode = kCAFillModeForwards; o.removedOnCompletion = NO;
@@ -3386,6 +3389,16 @@ static CGFloat xcvc_rowH(UIViewController *self, SEL _cmd) {
     return MenuWantHeight(self) > 0.0 ? 58.0 : h;
 }
 
+// The stock close begins here: the card starts back into its tile with it, not after the stock card is gone.
+static void xcvc_willTransition(UIViewController *self, SEL _cmd, BOOL expanded) {
+    IMP o = VCOrigIMP(self, _cmd);
+    if (o) ((void (*)(id, SEL, BOOL))o)(self, _cmd, expanded);
+    if (!expanded && self.isViewLoaded) {
+        __weak UIView *wv = self.view;
+        dispatch_async(dispatch_get_main_queue(), ^{ UIView *v = wv; if (v) CloseMenuCard(v); });
+    }
+}
+
 static UIViewController *MenuController(UIView *content) {
     for (UIResponder *r = content.nextResponder; r; r = r.nextResponder)
         if ([r isKindOfClass:UIViewController.class]) return (UIViewController *)r;
@@ -3423,12 +3436,13 @@ static void AdoptMenuController(UIViewController *vc) {
     NSString *mark = [NSString stringWithFormat:@"%p|adopted", (void *)c];
     if (gVCOrig[mark]) return;
     gVCOrig[mark] = [NSValue valueWithPointer:NULL];
-    struct { const char *sel; IMP imp; } list[3] = {
+    struct { const char *sel; IMP imp; } list[4] = {
         { "setPreferredContentSize:", (IMP)xcvc_setPCS },
         { "preferredExpandedContentHeight", (IMP)xcvc_expandedH },
         { "_defaultMenuItemHeight", (IMP)xcvc_rowH },
+        { "willTransitionToExpandedContentMode:", (IMP)xcvc_willTransition },
     };
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         SEL sel = sel_registerName(list[i].sel);
         Method m = class_getInstanceMethod(c, sel);
         if (!m) continue;
@@ -3478,6 +3492,7 @@ static void MorphRadius(CALayer *l, CGFloat a, CGFloat b, BOOL opening, BOOL hol
 // box to its own, the corners with it, the list fading in once the shape is about there.
 static void AnimateMenuCardOpen(XCMenuCardView *card, UIView *content, CGRect from, CGRect to, CGFloat fromR, CGFloat toR) {
     objc_setAssociatedObject(card, kMenuCloseTokenKey, @([objc_getAssociatedObject(card, kMenuCloseTokenKey) integerValue] + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(card, kMenuClosingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     for (CALayer *l in [@[card.layer] arrayByAddingObjectsFromArray:card.layer.sublayers ?: @[]]) {
         for (NSString *k in l.animationKeys) if ([k hasPrefix:@"xc.menu.b.close"] || [k hasPrefix:@"xc.menu.p.close"] || [k isEqualToString:@"xc.menu.rc"] || [k isEqualToString:@"xc.menu.fade"]) [l removeAnimationForKey:k];
     }
@@ -3501,16 +3516,24 @@ static void AnimateMenuCardOpen(XCMenuCardView *card, UIView *content, CGRect fr
     [content.layer addAnimation:f forKey:@"xc.menu.fade"];
 }
 
-// The card goes back into the tile it came from, the reverse of the way out; then it is hidden.
+// The card goes back into the tile it came from, the reverse of the way out; then it is hidden. It leaves the panel
+// for the window first: the panel is itself being scaled and moved by the stock close, and the card would be carried
+// along with it instead of arriving where the tile is.
 static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc) {
     NSValue *sv = objc_getAssociatedObject(content, kMenuSrcKey);
+    UIWindow *win = content.window;
     UIView *host = mc.superview;
-    if (!MotionAllowed() || !sv || !host || !mc.window) { mc.hidden = YES; return; }
-    CGRect src = [host convertRect:sv.CGRectValue fromView:nil];
-    if (src.size.width < 20.0 || src.size.height < 20.0 || mc.bounds.size.width < 100.0) { mc.hidden = YES; return; }
+    if (!MotionAllowed() || !sv || !win || !host || !mc.window) { mc.hidden = YES; return; }
+    CGRect src = sv.CGRectValue;
+    CGRect cur = [host convertRect:mc.frame toView:win];
+    if (src.size.width < 20.0 || src.size.height < 20.0 || cur.size.width < 100.0) { mc.hidden = YES; return; }
     NSInteger token = [objc_getAssociatedObject(mc, kMenuCloseTokenKey) integerValue] + 1;
     objc_setAssociatedObject(mc, kMenuCloseTokenKey, @(token), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    CGSize fs = mc.bounds.size;
+    objc_setAssociatedObject(mc, kMenuClosingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (host != win) { [mc removeFromSuperview]; [win addSubview:mc]; }
+    mc.transform = CGAffineTransformIdentity;
+    mc.frame = cur;
+    CGSize fs = cur.size;
     CGPoint fp = mc.layer.position;
     CGFloat fromR = mc.layer.cornerRadius, toR = MIN(src.size.height / 2.0, 32.0);
     SpringRect(mc.layer, fs, fp, src.size, CGPointMake(CGRectGetMidX(src), CGRectGetMidY(src)), @"closecard", YES);
@@ -3524,7 +3547,7 @@ static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc) {
     }
     CABasicAnimation *f = [CABasicAnimation animationWithKeyPath:@"opacity"];
     f.fromValue = @1.0; f.toValue = @0.0;
-    f.beginTime = CACurrentMediaTime() + MenuMorphTime() * 0.55; f.duration = 0.18;
+    f.beginTime = CACurrentMediaTime() + MenuMorphTime() * 0.6; f.duration = 0.16;
     f.fillMode = kCAFillModeBoth; f.removedOnCompletion = NO;
     [mc.layer addAnimation:f forKey:@"xc.menu.fade"];
     __weak XCMenuCardView *wm = mc;
@@ -3532,6 +3555,7 @@ static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc) {
         XCMenuCardView *m = wm;
         if (!m || [objc_getAssociatedObject(m, kMenuCloseTokenKey) integerValue] != token) return;   // opened again meanwhile
         m.hidden = YES;
+        objc_setAssociatedObject(m, kMenuClosingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         for (CALayer *l in [@[m.layer] arrayByAddingObjectsFromArray:m.layer.sublayers ?: @[]]) {
             for (NSString *k in l.animationKeys) if ([k hasPrefix:@"xc.menu."]) [l removeAnimationForKey:k];
         }
@@ -3578,9 +3602,14 @@ static void LayoutMenuContent(UIView *content) {
         // a tile: remember where it is (the card comes out of it), and give the tile back what the card took
         if (win && W0 > 20.0 && H > 20.0 && W0 < 250.0)
             objc_setAssociatedObject(content, kMenuSrcKey, [NSValue valueWithCGRect:[content convertRect:content.bounds toView:nil]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (mc && !mc.hidden) mc.hidden = YES;
-        CloseMenuCard(content);
+        objc_setAssociatedObject(content, kMenuClosingUntilKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (objc_getAssociatedObject(content, kMenuOpenKey)) CloseMenuCard(content);   // it goes back into its tile
+        else if (mc && !mc.hidden && !objc_getAssociatedObject(mc, kMenuClosingKey)) mc.hidden = YES;
         return;
+    }
+    {   // the card is on its way back into its tile: the stock close shrinking the content is not a new open
+        NSNumber *until = objc_getAssociatedObject(content, kMenuClosingUntilKey);
+        if (until && CACurrentMediaTime() < until.doubleValue) return;
     }
 
     // the card: narrower than the stock one, on the side of the tile it comes out of
