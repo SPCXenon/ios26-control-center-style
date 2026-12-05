@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.54
+// IOS26CCStyle 0.4.55
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.54"
+#define XC_VERSION "0.4.55"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -3559,7 +3559,7 @@ static BOOL MenuRowHasText(UIView *item) {
         for (UIView *l in s.subviews) {
             if (![l isKindOfClass:UILabel.class]) continue;
             NSString *t = ((UILabel *)l).text;
-            if (t.length > 0 && ![t isEqualToString:@"(null)"]) return YES;
+            if ([t stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length > 0 && ![t isEqualToString:@"(null)"]) return YES;
         }
     }
     return NO;
@@ -3631,7 +3631,9 @@ static void LayoutMenuContent(UIView *content) {
         for (NSUInteger i = 0; i < q.count && i < 120; i++) {
             for (UIView *a in q[i].subviews) {
                 if ([NSStringFromClass(a.class) isEqualToString:@"CCUIMenuModuleItemView"]) {
-                    if (!a.hidden && a.bounds.size.height >= 20.0 && MenuRowHasText(a)) { vis++; if (rh < 1.0) rh = a.bounds.size.height; }
+                    BOOL has = MenuRowHasText(a);
+                    if (a.hidden == has) a.hidden = !has;   // the stock list keeps six rows, the unused ones holding a space
+                    if (has) { vis++; if (rh < 1.0 && a.bounds.size.height >= 20.0) rh = a.bounds.size.height; }
                     continue;
                 }
                 [q addObject:a];
