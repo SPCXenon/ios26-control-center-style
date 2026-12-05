@@ -1,4 +1,4 @@
-// IOS26CCStyle 0.4.57
+// IOS26CCStyle 0.4.58
 // iOS 26 "Liquid Glass" look for the iOS 18 Control Center.
 // Target: iOS 18.x · rootless (Dopamine / ElleKit) · arm64e · SpringBoard only.
 //
@@ -23,7 +23,7 @@
 
 static NSString *const kPrefsDomain = @"com.xenon.ios26ccstyle";
 static NSString *const kReloadNotification = @"com.xenon.ios26ccstyle/reload";
-#define XC_VERSION "0.4.57"
+#define XC_VERSION "0.4.58"
 
 // The parts of the decision making that need neither UIKit nor Foundation live in common/LGLogic.h,
 // so CI proves them on the build machine (tests/test_logic.c) instead of only on the phone.
@@ -3293,6 +3293,18 @@ static void CloseMenuCard(UIView *content) {
         o.fillMode = kCAFillModeForwards; o.removedOnCompletion = NO;
         [content.layer addAnimation:o forKey:@"xc.menu.out"];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((MenuMorphTime() + 0.08) * NSEC_PER_SEC)), dispatch_get_main_queue(), restore);
+        // the tile's own glyph fades in under the card as it arrives, not after it is gone
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MenuMorphTime() * 0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            UIView *c = wc;
+            if (!c || objc_getAssociatedObject(c, kMenuOpenKey)) return;
+            for (UIView *v in c.superview.subviews) {
+                if (![NSStringFromClass(v.class) isEqualToString:@"CCUIControlTemplateView"]) continue;
+                CABasicAnimation *g = [CABasicAnimation animationWithKeyPath:@"opacity"];
+                g.fromValue = @0.0; g.toValue = @1.0; g.duration = MenuMorphTime() * 0.4;
+                v.layer.opacity = 1.0;
+                [v.layer addAnimation:g forKey:@"xc.menu.glyph"];
+            }
+        });
     } else {
         if (mc) mc.hidden = YES;
         restore();
@@ -3302,12 +3314,17 @@ static void CloseMenuCard(UIView *content) {
 // The stock close does not always lay the content out again: watch for it going away.
 static void WatchMenuCard(UIView *content) {
     __weak UIView *wc = content;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIView *c = wc;
         if (!c || !objc_getAssociatedObject(c, kMenuOpenKey)) return;
         BOOL gone = !c.window || c.hidden || c.alpha < 0.05 || c.bounds.size.width < 250.0 || c.bounds.size.height < 150.0 ||
                     c.superview.hidden || c.superview.alpha < 0.05;
         if (gone) { CloseMenuCard(c); return; }
+        for (UIView *f in c.subviews) {   // the stock list hides its settings row again after a layout
+            if (![NSStringFromClass(f.class) isEqualToString:@"CCUIMenuModuleItemView"]) continue;
+            if (f.hidden) f.hidden = NO;
+            if (f.alpha < 1.0) f.alpha = 1.0;
+        }
         WatchMenuCard(c);
     });
 }
@@ -3453,6 +3470,27 @@ static void AdoptMenuController(UIViewController *vc) {
 
 static const void *kMenuCloseTokenKey = &kMenuCloseTokenKey;   // on the card: bumped by every close and open
 
+// Out of the tile the card overshoots a little (the reference does); back into it, it settles without
+// overshoot, since a shape that shrinks past its tile and back looks wrong.
+static void SpringParams(CASpringAnimation *a, BOOL closing) {
+    a.mass = 1.0;
+    a.stiffness = closing ? 150.0 : 130.0;
+    a.damping = closing ? 24.5 : 18.7;
+    a.initialVelocity = 0.0;
+}
+
+static CFTimeInterval MenuMorphTime(void) {   // closing
+    CASpringAnimation *a = [CASpringAnimation animationWithKeyPath:@"bounds"];
+    SpringParams(a, YES);
+    return a.settlingDuration;
+}
+
+static CFTimeInterval MenuOpenTime(void) {
+    CASpringAnimation *a = [CASpringAnimation animationWithKeyPath:@"bounds"];
+    SpringParams(a, NO);
+    return a.settlingDuration;
+}
+
 static void SpringRect(CALayer *l, CGSize fs, CGPoint fp, CGSize ts, CGPoint tp, NSString *tag, BOOL hold) {
     CASpringAnimation *b = [CASpringAnimation animationWithKeyPath:@"bounds"];
     b.fromValue = [NSValue valueWithCGRect:CGRectMake(0.0, 0.0, fs.width, fs.height)];
@@ -3461,18 +3499,12 @@ static void SpringRect(CALayer *l, CGSize fs, CGPoint fp, CGSize ts, CGPoint tp,
     p.fromValue = [NSValue valueWithCGPoint:fp];
     p.toValue   = [NSValue valueWithCGPoint:tp];
     for (CASpringAnimation *a in @[b, p]) {
-        a.mass = 1.0; a.damping = 17.6; a.stiffness = 120.0; a.initialVelocity = 0.0;
+        SpringParams(a, hold);
         a.duration = a.settlingDuration;
         if (hold) { a.fillMode = kCAFillModeForwards; a.removedOnCompletion = NO; }
     }
     [l addAnimation:b forKey:[@"xc.menu.b." stringByAppendingString:tag]];
     [l addAnimation:p forKey:[@"xc.menu.p." stringByAppendingString:tag]];
-}
-
-static CFTimeInterval MenuMorphTime(void) {
-    CASpringAnimation *a = [CASpringAnimation animationWithKeyPath:@"bounds"];
-    a.mass = 1.0; a.damping = 17.6; a.stiffness = 120.0;
-    return a.settlingDuration;
 }
 
 // The corners follow the reference: from the tile's they swell to an oval while the shape is still small and
@@ -3483,7 +3515,7 @@ static void MorphRadius(CALayer *l, CGFloat a, CGFloat b, BOOL opening, BOOL hol
     k.keyTimes = opening ? @[@0.0, @0.35, @1.0] : @[@0.0, @0.65, @1.0];
     k.timingFunctions = @[[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut],
                           [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut]];
-    k.duration = MenuMorphTime();
+    k.duration = opening ? MenuOpenTime() : MenuMorphTime();
     if (hold) { k.fillMode = kCAFillModeForwards; k.removedOnCompletion = NO; }
     [l addAnimation:k forKey:opening ? @"xc.menu.r" : @"xc.menu.rc"];
 }
@@ -3511,7 +3543,7 @@ static void AnimateMenuCardOpen(XCMenuCardView *card, UIView *content, CGRect fr
     // the rows come in after the shape, not with it
     CABasicAnimation *f = [CABasicAnimation animationWithKeyPath:@"opacity"];
     f.fromValue = @0.0; f.toValue = @1.0;
-    f.beginTime = CACurrentMediaTime() + 0.22; f.duration = 0.25;
+    f.beginTime = CACurrentMediaTime() + 0.18; f.duration = 0.3;
     f.fillMode = kCAFillModeBackwards;
     [content.layer addAnimation:f forKey:@"xc.menu.fade"];
 }
