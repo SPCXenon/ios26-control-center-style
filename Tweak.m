@@ -3238,6 +3238,7 @@ static void MenuLog(NSString *line) {
     LGWriteDiagnostic(@"ios26ccstyle-menu-style.txt", acc);
 }
 
+static const void *kMenuFooterKey = &kMenuFooterKey;   // on the settings row: held visible while a card is open
 static const void *kMenuSrcKey  = &kMenuSrcKey;    // on the card's content view: where the tile is (window coordinates)
 static const void *kMenuCardKey = &kMenuCardKey;   // on the card's content view: its XCMenuCardView
 static const void *kMenuOpenKey = &kMenuOpenKey;   // set while the card is up
@@ -3311,6 +3312,33 @@ static void CloseMenuCard(UIView *content) {
     }
 }
 
+// The stock list hides its settings row again shortly after the card opens, which is why the footer
+// used to be re-shown from a 60 ms poll: for the frames in between the footer was simply missing.
+// Hold it visible at the source instead - while the card is open, a hide of the lowest row is
+// dropped, so the footer is there from the first frame and nothing has to put it back.
+static void (*orig_item_setHidden)(UIView *, SEL, BOOL);
+static void new_item_setHidden(UIView *self, SEL _cmd, BOOL hidden) {
+    if (hidden && gEnabled && gStyleMenus) {
+        UIView *content = self.superview;
+        if (content && objc_getAssociatedObject(content, kMenuOpenKey) &&
+            ![NSStringFromClass(self.class) isEqualToString:@"CCUIMenuModuleItemView"]) {
+            content = nil;   // only a list row is a footer candidate
+        }
+        if (content) {
+            BOOL lowest = YES;
+            for (UIView *s in content.subviews) {
+                if (![NSStringFromClass(s.class) isEqualToString:@"CCUIMenuModuleItemView"]) continue;
+                if (s != self && s.frame.origin.y > self.frame.origin.y) { lowest = NO; break; }
+            }
+            if (lowest && !self.hidden) {
+                objc_setAssociatedObject(self, kMenuFooterKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                return;   // the settings row stays up while the list is open
+            }
+        }
+    }
+    orig_item_setHidden(self, _cmd, hidden);
+}
+
 // The stock close does not always lay the content out again: watch for it going away.
 static void WatchMenuCard(UIView *content) {
     __weak UIView *wc = content;
@@ -3320,11 +3348,6 @@ static void WatchMenuCard(UIView *content) {
         BOOL gone = !c.window || c.hidden || c.alpha < 0.05 || c.bounds.size.width < 250.0 || c.bounds.size.height < 150.0 ||
                     c.superview.hidden || c.superview.alpha < 0.05;
         if (gone) { CloseMenuCard(c); return; }
-        for (UIView *f in c.subviews) {   // the stock list hides its settings row again after a layout
-            if (![NSStringFromClass(f.class) isEqualToString:@"CCUIMenuModuleItemView"]) continue;
-            if (f.hidden) f.hidden = NO;
-            if (f.alpha < 1.0) f.alpha = 1.0;
-        }
         WatchMenuCard(c);
     });
 }
@@ -3621,6 +3644,15 @@ static BOOL MenuRowHasText(UIView *item) {
     return NO;
 }
 
+// The reference menu card is less rounded than a tile, and the module cap (maxRadius, 46 pt)
+// must not reach it: a tall card at 46 pt reads as a pill. Wide cards keep a little more
+// roundness than tall ones, hence the width term.
+static CGFloat LGMenuCardRadius(CGFloat cardW, CGFloat cardH) {
+    CGFloat byHeight = cardH * 0.10;
+    CGFloat byWidth  = cardW * 0.13;
+    return MIN(34.0, MIN(cardW, MAX(28.0, MIN(byHeight, byWidth))));
+}
+
 static void LayoutMenuContent(UIView *content) {
     if (!gEnabled || !gStyleMenus) return;
     UIView *panel = content.superview;
@@ -3681,7 +3713,10 @@ static void LayoutMenuContent(UIView *content) {
     NSMutableArray<UIView *> *chain = [NSMutableArray array];   // scroll view up to (not including) the content
     for (UIView *v = sc; v && v != content; v = v.superview) [chain addObject:v];
     list = chain.count ? chain.lastObject : nil;
-    const CGFloat top = 12.0, footerH = 48.0, bottomPad = 6.0;
+    // the stock header (module icon, title, toggle) stays: the reference keeps it, so the
+    // list starts below it. 44 pt is the reference row height for icon + title + toggle.
+    const CGFloat headerH = 44.0;
+    const CGFloat top = headerH + 8.0, footerH = 48.0, bottomPad = 6.0;
     // the card is as high as its list needs (rows, the footer, a little air) from the first layout on, not the
     // stock card's height, so it does not grow after it has opened; its top sits at the tile it came out of
     CGFloat Hc = H, oy = 0.0, needH = 0.0;
@@ -3700,7 +3735,7 @@ static void LayoutMenuContent(UIView *content) {
                 [q addObject:a];
             }
         }
-        CGFloat rows = MAX(vis, 2) * MAX(rh, 58.0);
+        CGFloat rows = MAX(vis, 2) * MAX(rh, 54.0);   // reference rows are ~54 pt, not 58
         CGFloat need = top + rows + 8.0 + (footer ? footerH + bottomPad : bottomPad);
         needH = MAX(190.0, MIN(MIN(504.0, ws.height * 0.62), ceil(need)));
         Hc = MIN(H, needH);
@@ -3714,8 +3749,10 @@ static void LayoutMenuContent(UIView *content) {
         t.layer.filters = nil;
         t.layer.compositingFilter = nil;
         t.alpha = 1.0;
-        t.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.20];
-        CGRect tf = CGRectMake(x0, footerY - 0.5, W, MAX(0.5, 1.0 / MAX(1.0, win.screen.scale)));
+        t.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
+        // the reference draws a hairline inset from both edges, not an edge-to-edge rule
+        CGRect tf = CGRectMake(x0 + 18.0, footerY - 0.5,
+                               MAX(0.0, W - 36.0), MAX(0.5, 1.0 / MAX(1.0, win.screen.scale)));
         if (!CGRectEqualToRect(t.frame, tf)) t.frame = tf;
     }
     if (footer && !CGRectEqualToRect(footer.frame, CGRectMake(x0, footerY, W, footerH))) footer.frame = CGRectMake(x0, footerY, W, footerH);
@@ -3789,7 +3826,7 @@ static void LayoutMenuContent(UIView *content) {
     }
 
     // the card's own glass, under the content
-    const CGFloat r = 28.0;
+    const CGFloat r = LGMenuCardRadius(W, Hc);
     CGRect cr = CGRectMake(x0, oy, W, Hc);
     BOOL dark = IsDarkUI(panel);
     if (gGlass > 0.001) {
@@ -3809,13 +3846,25 @@ static void LayoutMenuContent(UIView *content) {
         if (mc.hidden) mc.hidden = NO;
         NSArray *sib = panel.subviews;
         if (mc.superview != panel || [sib indexOfObject:mc] > [sib indexOfObject:content]) [panel insertSubview:mc belowSubview:content];
-        if (!CGRectEqualToRect(mc.frame, cr)) mc.frame = cr;
+        // Start the card as the tile it came out of. AnimateMenuCardOpen springs from the tile's
+        // rect, so if the model frame is already the final one the first frame of the animation is
+        // the full card and the shape visibly jumps. With the model frame at the tile, frame one
+        // *is* the tile and the same glass simply grows out of it, which is the reference handoff.
+        CGRect start = cr;
+        if (!CGRectIsNull(src) && src.size.width >= 20.0 && src.size.height >= 20.0) {
+            CGFloat h = cr.size.height * (src.size.height / MAX(1.0, mc.bounds.size.height));
+            h = MAX(24.0, MIN(cr.size.height, h));
+            CGFloat w = MAX(24.0, MIN(cr.size.width, src.size.width));
+            start = CGRectMake(cr.origin.x + (CGRectGetMidX(src) - pwX - cr.origin.x) - w * 0.5,
+                               cr.origin.y + (CGRectGetMidY(src) - pwY - cr.origin.y) - h * 0.5, w, h);
+        }
+        if (!CGRectEqualToRect(mc.frame, start)) mc.frame = start;
         mc.layer.cornerCurve = kCACornerCurveContinuous;
         mc.layer.cornerRadius = r;
         XCGlassView *g = nil;
         for (UIView *s in mc.subviews) if ([s isKindOfClass:XCGlassView.class]) g = (XCGlassView *)s;
         if (g) {
-            if (!CGRectEqualToRect(g.frame, mc.bounds)) g.frame = mc.bounds;
+            if (!CGRectEqualToRect(g.frame, mc.bounds)) g.frame = mc.bounds;   // follows the start rect
             g.layer.cornerCurve = kCACornerCurveContinuous;
             g.layer.cornerRadius = r;
             g.layer.masksToBounds = YES;
@@ -3828,7 +3877,7 @@ static void LayoutMenuContent(UIView *content) {
         ApplyDecor(mc, mc.bounds, r);
         {   // the reference menu has a quiet edge: a soft hairline, no streak or glints
             CALayer *e = objc_getAssociatedObject(mc, kEdgesKey);
-            if (e) e.opacity = 0.6;
+            if (e) e.opacity = 0.35;   // reference: a hairline, not a bevel
             const void *soft[] = { kSheenKey, kHotTLKey, kHotBRKey, kStreakKey };
             for (size_t i = 0; i < 4; i++) { CALayer *l = objc_getAssociatedObject(mc, soft[i]); if (l) l.opacity = 0.3; }
         }
@@ -3850,6 +3899,19 @@ static void LayoutMenuContent(UIView *content) {
             if (t == mc || t == content) continue;
             if (IsExactMaterial(t)) { if (!t.hidden) t.hidden = YES; continue; }
             if (![NSStringFromClass(t.class) isEqualToString:@"CCUIControlTemplateView"]) continue;
+            // Cut to zero this is a hole in the page for the length of the spring, and the card then
+            // reads as a second object laid over it. Fade it out as the card grows instead, so at the
+            // midpoint there is one surface, not a card over a gap.
+            if (MotionAllowed()) {
+                CGFloat from = t.layer.opacity;
+                CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+                fade.fromValue = @(from);
+                fade.toValue = @0.0;
+                fade.beginTime = CACurrentMediaTime() + MenuOpenTime() * 0.2;
+                fade.duration = MAX(0.05, MenuOpenTime() * 0.6);
+                fade.fillMode = kCAFillModeBackwards;
+                [t.layer addAnimation:fade forKey:@"xc.menu.srcfade"];
+            }
             t.layer.opacity = 0.0;
             t.userInteractionEnabled = NO;
         }
@@ -4873,6 +4935,9 @@ static void IOS26CCStyleInit(void) {
                 PerfFlush();
             }];
         }
+
+        LGLaunchStep("hook CCUIMenuModuleItemView setHidden");
+        InstallHook("CCUIMenuModuleItemView", @selector(setHidden:), (IMP)new_item_setHidden, (IMP *)&orig_item_setHidden);
 
         LGLaunchStep("hook CCUIContentModuleBackgroundView");
         Install_ModuleFill  ("CCUIContentModuleBackgroundView");
