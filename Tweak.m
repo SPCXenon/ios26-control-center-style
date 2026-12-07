@@ -511,7 +511,13 @@ static void CaptureBackdropLuminance(UIWindow *cc) {
                 gBackLum[y][x] = (0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]) / 255.0;
             }
         }
-        gBackLumValid = YES;
+        // A snapshot of a backdrop / blur layer comes back black: those layers do not draw into a
+        // bitmap context. An all-zero grid is therefore "could not measure", not "the wallpaper is
+        // black" - trusting it picked the dark tint and the heavy edge on every tile, which is what
+        // makes the panel look like plastic. Mark it unmeasured and let the neutral value stand.
+        CGFloat maxLum = 0.0;
+        for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) maxLum = MAX(maxLum, gBackLum[y][x]);
+        gBackLumValid = maxLum > 0.02;
     } @catch (__unused NSException *e) { gBackLumValid = NO; }
 }
 
@@ -3238,6 +3244,8 @@ static void MenuLog(NSString *line) {
     LGWriteDiagnostic(@"ios26ccstyle-menu-style.txt", acc);
 }
 
+static NSHashTable *gMenuStockHidden;   // stock tiles hidden for a card: put back on close
+static const void *kMenuStartKey  = &kMenuStartKey;   // on the content view: the start rect is still owed
 static const void *kMenuFooterKey = &kMenuFooterKey;   // on the settings row: held visible while a card is open
 static const void *kMenuSrcKey  = &kMenuSrcKey;    // on the card's content view: where the tile is (window coordinates)
 static const void *kMenuCardKey = &kMenuCardKey;   // on the card's content view: its XCMenuCardView
@@ -3277,6 +3285,10 @@ static void CloseMenuCard(UIView *content) {
             if (![NSStringFromClass(v.class) isEqualToString:@"CCUIControlTemplateView"]) continue;
             v.layer.opacity = 1.0;
             v.userInteractionEnabled = YES;
+        }
+        if (gMenuStockHidden) {
+            for (UIView *v in gMenuStockHidden.allObjects) { v.hidden = NO; v.userInteractionEnabled = YES; }
+            [gMenuStockHidden removeAllObjects];
         }
         HideInnerGlass(panel, nil, NO, 0);
         if (panel) [gMenuPanels removeObject:panel];
@@ -3743,8 +3755,9 @@ static void LayoutMenuContent(UIView *content) {
     if (!CGRectIsNull(src)) oy = MAX(0.0, MIN(H - Hc, floor(CGRectGetMinY(src) - pwY - 6.0)));
     CGFloat footerY = footer ? oy + Hc - footerH - bottomPad : oy + Hc - bottomPad;
     for (UIView *t in thin) {
-        BOOL header = t.frame.origin.y < H * 0.5 && !(t.frame.origin.y >= oy + Hc * 0.5);
-        if (header) { MenuHide(content, t); continue; }
+        // a separator above the list belongs to the header: hide it, but leave the header views
+        BOOL headerRule = t.frame.origin.y < H * 0.5 && !(t.frame.origin.y >= oy + Hc * 0.5);
+        if (headerRule) { MenuHide(content, t); continue; }
         t.hidden = NO;
         t.layer.filters = nil;
         t.layer.compositingFilter = nil;
@@ -3768,8 +3781,36 @@ static void LayoutMenuContent(UIView *content) {
         }
         for (UIView *st in sc.subviews) {
             if (![st isKindOfClass:UIStackView.class]) continue;
-            if (fabs(st.frame.size.width - W) < 0.5) continue;
-            CGRect f = st.frame; f.size.width = W; st.frame = f;
+            if (fabs(st.frame.size.width - W) > 0.5) { CGRect f = st.frame; f.size.width = W; st.frame = f; }
+        }
+        // The stock rows are 69.3 pt; the reference is about 54. Resize the rows and the stack that
+        // holds them, or the card is taller than its content and the rows stay heavy.
+        const CGFloat rowH = 54.0;
+        NSMutableArray<UIView *> *rows = [NSMutableArray array];
+        NSMutableArray<UIView *> *q2 = [NSMutableArray arrayWithObject:sc];
+        for (NSUInteger i = 0; i < q2.count && i < 120; i++) {
+            for (UIView *a in q2[i].subviews) {
+                if ([NSStringFromClass(a.class) isEqualToString:@"CCUIMenuModuleItemView"]) { [rows addObject:a]; continue; }
+                [q2 addObject:a];
+            }
+        }
+        for (UIView *r in rows) {
+            if (r.hidden) continue;
+            CGRect f = r.frame;
+            f.size.height = rowH;
+            if (!CGRectEqualToRect(r.frame, f)) r.frame = f;
+            for (UIView *s in r.subviews) {   // keep the two labels where the reference puts them
+                if (![s isKindOfClass:UILabel.class] && [s.subviews count] == 0) continue;
+                if (s.frame.origin.y > rowH) { CGRect lf = s.frame; lf.origin.y = 15.0; s.frame = lf; }
+            }
+        }
+        for (UIView *st in sc.subviews) {
+            if (![st isKindOfClass:UIStackView.class]) continue;
+            CGFloat h = 0.0;
+            for (UIView *r in rows) if (!r.hidden) h += rowH;
+            if (h > 0.0 && fabs(st.frame.size.height - h) > 0.5) {
+                CGRect f = st.frame; f.size.height = h; st.frame = f;
+            }
         }
         if (fabs(sc.contentSize.width - W) > 0.5) sc.contentSize = CGSizeMake(W, sc.contentSize.height);
     }
@@ -3779,6 +3820,15 @@ static void LayoutMenuContent(UIView *content) {
         for (UIView *v in chain) if (v != sc) [holders addObject:v];
         for (UIView *h in holders) for (UIView *s in h.subviews) {
             if ([chain containsObject:s] || s == footer || [thin containsObject:s] || [s isKindOfClass:UIActivityIndicatorView.class]) continue;
+            // The reference keeps the module header: the icon, the title and the status line. They are
+            // stock views near the top of the content (UILabel "Bluetooth", a status UILabel and a
+            // CCUIControlTemplateView holding the glyph) and used to be swept up with the chrome.
+            if (s.frame.origin.y < H * 0.35) {
+                NSString *sn = NSStringFromClass(s.class);
+                BOOL isHeader = [s isKindOfClass:UILabel.class] ||
+                                [sn isEqualToString:@"CCUIControlTemplateView"];
+                if (isHeader) { s.hidden = NO; continue; }
+            }
             MenuHide(content, s);
         }
     }
@@ -3850,15 +3900,36 @@ static void LayoutMenuContent(UIView *content) {
         // rect, so if the model frame is already the final one the first frame of the animation is
         // the full card and the shape visibly jumps. With the model frame at the tile, frame one
         // *is* the tile and the same glass simply grows out of it, which is the reference handoff.
+        // The start rect is applied on the pass that *opens* the card, once. Setting it on every
+        // layout pins the card to the tile for good: CA animations move the presentation layer
+        // only, so a later pass would write the tile box back onto the model and the card settles
+        // at tile size (142x64 on an iPhone XS). Every later pass leaves the model at the target.
+        BOOL openingNow = NO;
+        if (!objc_getAssociatedObject(content, kMenuOpenKey)) {
+            objc_setAssociatedObject(content, kMenuStartKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            openingNow = YES;
+        }
         CGRect start = cr;
-        if (!CGRectIsNull(src) && src.size.width >= 20.0 && src.size.height >= 20.0) {
-            CGFloat h = cr.size.height * (src.size.height / MAX(1.0, mc.bounds.size.height));
-            h = MAX(24.0, MIN(cr.size.height, h));
-            CGFloat w = MAX(24.0, MIN(cr.size.width, src.size.width));
-            start = CGRectMake(cr.origin.x + (CGRectGetMidX(src) - pwX - cr.origin.x) - w * 0.5,
-                               cr.origin.y + (CGRectGetMidY(src) - pwY - cr.origin.y) - h * 0.5, w, h);
+        if (objc_getAssociatedObject(content, kMenuStartKey) && !CGRectIsNull(src)) {
+            objc_setAssociatedObject(content, kMenuStartKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            // A source rect with its origin at 0,0 is not a tile: it was taken while the content
+            // view was still outside the window, and a card placed from it lands off screen.
+            BOOL srcUsable = src.size.width >= 20.0 && src.size.height >= 20.0 &&
+                             src.size.width < ws.width - 12.0 &&
+                             (fabs(src.origin.x) > 0.5 || fabs(src.origin.y) > 0.5);
+            if (srcUsable) {
+                CGFloat w = MAX(24.0, MIN(cr.size.width, src.size.width));
+                CGFloat h = MAX(24.0, MIN(cr.size.height, cr.size.height * (src.size.height / MAX(1.0, Hc))));
+                start = CGRectMake(cr.origin.x + (CGRectGetMidX(src) - pwX - cr.origin.x) - w * 0.5,
+                                   cr.origin.y + (CGRectGetMidY(src) - pwY - cr.origin.y) - h * 0.5, w, h);
+                start.origin.x = MAX(0.0, MIN(ws.width - w, start.origin.x));
+                start.origin.y = MAX(0.0, MIN(ws.height - h, start.origin.y));
+            } else {
+                start = cr;   // no usable tile: open without the grow, rather than from a bad rect
+            }
         }
         if (!CGRectEqualToRect(mc.frame, start)) mc.frame = start;
+        (void)openingNow;
         mc.layer.cornerCurve = kCACornerCurveContinuous;
         mc.layer.cornerRadius = r;
         XCGlassView *g = nil;
@@ -3898,7 +3969,14 @@ static void LayoutMenuContent(UIView *content) {
         for (UIView *t in panel.subviews) {
             if (t == mc || t == content) continue;
             if (IsExactMaterial(t)) { if (!t.hidden) t.hidden = YES; continue; }
-            if (![NSStringFromClass(t.class) isEqualToString:@"CCUIControlTemplateView"]) continue;
+            // The stock expanded tile carries a white fill (alpha 0.82 on an iPhone XS). Fading its
+            // opacity still leaves it compositing under the card as a bright surface; hide it, and
+            // every one of its descendants, while the card is up.
+            if ([NSStringFromClass(t.class) isEqualToString:@"CCUIControlTemplateView"]) {
+                if (!t.hidden) { t.hidden = YES; if (!gMenuStockHidden) gMenuStockHidden = [NSHashTable weakObjectsHashTable]; [gMenuStockHidden addObject:t]; }
+                t.userInteractionEnabled = NO;
+                continue;
+            }
             // Cut to zero this is a hole in the page for the length of the spring, and the card then
             // reads as a second object laid over it. Fade it out as the card grows instead, so at the
             // midpoint there is one surface, not a card over a gap.
