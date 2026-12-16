@@ -1,6 +1,6 @@
 # Changelog
 
-Package version stays **0.4.22** until explicitly bumped; everything below is on branch
+Package version stays **0.4.58** until explicitly bumped; everything below is on branch
 `liquid-glass-0.5.0`.
 
 ## Xperimental — diagnostics that close their own loop

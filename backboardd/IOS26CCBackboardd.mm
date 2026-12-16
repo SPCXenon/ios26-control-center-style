@@ -8,6 +8,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <atomic>
 #include <mach/mach_time.h>
 #import "LGHostRegistry.h"
 #import "LGLensRectState.h"
@@ -98,7 +99,9 @@ static void lgClearLogDirectory(void) {
         if (strncmp(entry->d_name, "xenonglass", 10) != 0) continue;
         // keep the crash-loop guard and safe-mode notice across restarts
         if (strstr(entry->d_name, "guard") || strstr(entry->d_name, "safemode") ||
-            strstr(entry->d_name, "alert") || strstr(entry->d_name, "previous") || strstr(entry->d_name, "crash")) continue;
+            strstr(entry->d_name, "alert") || strstr(entry->d_name, "previous") || strstr(entry->d_name, "crash") ||
+            strstr(entry->d_name, "breadcrumb") || strstr(entry->d_name, "identity-state") ||
+            strstr(entry->d_name, "inrender") || strstr(entry->d_name, "renderfail")) continue;
         char path[PATH_MAX] = {};
         snprintf(path, sizeof(path), "%s/%s", lgLogDirectory(), entry->d_name);
         unlink(path);
@@ -259,6 +262,35 @@ static bool lgShouldEnterSafeMode(void) {
     }
 
     if (state.disabled) return true;
+
+    // A leftover in-render marker means the last run died during its first custom frames.
+    if (access(lgLogPath("xenonglass-inrender"), F_OK) == 0) {
+        unlink(lgLogPath("xenonglass-inrender"));
+        uint32_t fails = 0;
+        int fd = open(lgLogPath("xenonglass-renderfail"), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            int64_t boot = 0;
+            uint32_t count = 0;
+            if (read(fd, &boot, sizeof(boot)) == (ssize_t)sizeof(boot) &&
+                read(fd, &count, sizeof(count)) == (ssize_t)sizeof(count) && boot == bootTime)
+                fails = count;
+            close(fd);
+        }
+        fails++;
+        fd = open(lgLogPath("xenonglass-renderfail"), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            int64_t boot = bootTime;
+            write(fd, &boot, sizeof(boot));
+            write(fd, &fails, sizeof(fails));
+            close(fd);
+        }
+        if (fails >= 2) {
+            state.disabled = 1;
+            lgWriteSafeModeState(&state);
+            lgWriteSafeModeNotice(fails);
+            return true;
+        }
+    }
 
     bool rapid = state.lastStartMilliseconds > 0
         && now >= state.lastStartMilliseconds
@@ -1427,7 +1459,10 @@ static bool lgDecodeTintColor(NSString *hex, simd_float4 *out) {
     return true;
 }
 
+static void lgRefreshRenderPrefs(void);
+
 static void lgReloadHostPrefs(void) {
+    lgRefreshRenderPrefs();
     NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:lgPrefsPath()];
     NSNumber *debugLogging = prefs[@"Debug.Logging.Enabled"];
     gLGBackboardDebugLogging = [debugLogging isKindOfClass:NSNumber.class]
@@ -1472,6 +1507,10 @@ static void lgReloadHostPrefs(void) {
             if ([cd isKindOfClass:[NSNumber class]]) {
                 g_hostParams[i].dispersionStrength = fmaxf(0.0f, fminf(1.0f, cd.floatValue)) * 6.0f;
                 overrides++;
+            } else {
+                // same default the tweak uses when the key is absent (0.35), so the refraction fringe and
+                // the rim agree before the slider has ever been touched
+                g_hostParams[i].dispersionStrength = 0.35f * 6.0f;
             }
         }
         NSNumber *dispersionEnabled = prefs[[p stringByAppendingString:@".DispersionEnabled"]];
@@ -1519,34 +1558,21 @@ static void lgStartPrefsObserver(void) {
         NULL, CFNotificationSuspensionBehaviorCoalesce);
 }
 
-// Glass blur radius (points) from the tweak's preferences, re-read at most every 1.5 s.
-static float lgGlassBlurPoints(void) {
-    static float v = 20.0f;
-    static CFAbsoluteTime last = 0;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - last > 1.5) {
-        last = now;
-        NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.xenon.ios26ccstyle.plist"];
-        id n = d[@"glassBlurRadius"];
-        v = [n isKindOfClass:NSNumber.class] ? fminf(40.0f, fmaxf(0.0f, roundf([n floatValue] * 100.0f) / 100.0f)) : 20.0f;
-    }
-    return v;
+// Glass blur radius and the sample-grid switch come from the tweak's preferences. They are read here,
+// never on the render thread: lgReloadHostPrefs calls this on every ParametersReloaded, and a slow
+// timer keeps them fresh as a backstop.
+static std::atomic<float> g_glassBlurPoints{20.0f};
+static std::atomic<bool> g_debugSampleGrid{false};
+static void lgRefreshRenderPrefs(void) {
+    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:lgPrefsPath()];
+    id n = d[@"glassBlurRadius"];
+    g_glassBlurPoints = [n isKindOfClass:NSNumber.class]
+        ? fminf(40.0f, fmaxf(0.0f, roundf([n floatValue] * 100.0f) / 100.0f)) : 20.0f;
+    id g = d[@"debugSampleGrid"];
+    g_debugSampleGrid = [g isKindOfClass:NSNumber.class] ? [(NSNumber *)g boolValue] : false;
 }
-
-// Debug: draw the sampling grid instead of glass, so the 1:1 mapping of the captured backdrop can be
-// checked against the wallpaper behind a tile.
-static bool lgDebugSampleGrid(void) {
-    static bool v = false;
-    static CFAbsoluteTime last = 0;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - last > 1.5) {
-        last = now;
-        NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:lgPrefsPath()];
-        id n = d[@"debugSampleGrid"];
-        v = [n isKindOfClass:NSNumber.class] ? [(NSNumber *)n boolValue] : false;
-    }
-    return v;
-}
+static float lgGlassBlurPoints(void) { return g_glassBlurPoints.load(); }
+static bool lgDebugSampleGrid(void) { return g_debugSampleGrid.load(); }
 
 // Which host table entry a (possibly thread-local copy) pointer belongs to, by preference prefix.
 static int lgHostIndexForParams(const LGHostParams *hp) {
@@ -1566,8 +1592,32 @@ static void lgBreadcrumb(const LGHostParams *hp, uint32_t atom, uint64_t w, uint
     char line[512];
     snprintf(line, sizeof(line), "%.0f host=%s atom=0x%x src=%llux%llu scale=%.2f\n",
              now, hp ? hp->prefPrefix : "?", atom, w, h, scale);
-    FILE *f = fopen(lgLogPath("xenonglass-breadcrumb.txt"), "w");
-    if (f) { fputs(line, f); fclose(f); }
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("xenon.glass.breadcrumb", DISPATCH_QUEUE_SERIAL);
+    });
+    NSString *text = [NSString stringWithUTF8String:line];
+    dispatch_async(queue, ^{
+        FILE *f = fopen(lgLogPath("xenonglass-breadcrumb.txt"), "w");
+        if (f) { fputs(text.UTF8String, f); fclose(f); }
+    });
+}
+
+// Crash guard for the first renders: a crash during Control Center's first custom draw happens long
+// after boot, so the start-to-start window never sees it. The marker exists while the first frames are
+// unproven; a start that finds it left over counts as a render crash, and two in one boot disable the hooks.
+static void lgRenderProven(void) {
+    static std::atomic<int> frames{0};
+    static std::atomic<bool> marked{false};
+    int n = frames.fetch_add(1) + 1;
+    if (n == 1 && !marked.exchange(true)) {
+        int fd = open(lgLogPath("xenonglass-inrender"), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd >= 0) close(fd);
+    } else if (n == 60) {
+        unlink(lgLogPath("xenonglass-inrender"));
+        unlink(lgLogPath("xenonglass-renderfail"));
+    }
 }
 
 static void ourCustomRender13(void *self, void *filter, void *layer, void *ctx,
@@ -1599,8 +1649,8 @@ static void ourCustomRender13(void *self, void *filter, void *layer, void *ctx,
     auto *surf     = (uint8_t *)surface;
 
     if (g_cmdBufOffset < 0) {
-        lglog("ourCustomRender13: command-buffer offset unresolved, skipping");
-        return;
+        lglog("ourCustomRender13: command-buffer offset unresolved, stock pass");
+        LG_PASSTHROUGH();
     }
 
     void *rawCmdBuf  = LGPeek(metalCtx + g_cmdBufOffset);
@@ -1609,25 +1659,25 @@ static void ourCustomRender13(void *self, void *filter, void *layer, void *ctx,
 
     if (!rawCmdBuf || !rawOrigTex) {
         lglog("ourCustomRender13: early exit, cmdBuf=%p origTex=%p", rawCmdBuf, rawOrigTex);
-        return;
+        LG_PASSTHROUGH();
     }
 
     __unsafe_unretained id<MTLCommandBuffer> cmdBuf  = (__bridge id<MTLCommandBuffer>)rawCmdBuf;
     __unsafe_unretained id<MTLTexture>       origTex = (__bridge id<MTLTexture>)rawOrigTex;
 
     __unsafe_unretained id<MTLDevice> device = origTex.device;
-    if (!device) { lglog("ourCustomRender13: origTex has no device, skip"); return; }
+    if (!device) { lglog("ourCustomRender13: origTex has no device, skip"); LG_PASSTHROUGH(); }
 
     uint64_t w = (uint64_t)origTex.width;
     uint64_t h = (uint64_t)origTex.height;
-    if (w == 0 || h == 0) { lglog("ourCustomRender13: zero dims, skip"); return; }
+    if (w == 0 || h == 0) { lglog("ourCustomRender13: zero dims, skip"); LG_PASSTHROUGH(); }
     R13TRACE("R13[%llu] cmdBuf=%p origTex=%p device=%p dims=%llux%llu", callN, rawCmdBuf, rawOrigTex, (__bridge void *)device, w, h);
 
     ensurePipeline(device);
-    if (!g_shaderLibrary) { lglog("ourCustomRender13: no shader library"); return; }
+    if (!g_shaderLibrary) { lglog("ourCustomRender13: no shader library"); LG_PASSTHROUGH(); }
 
     ensureUniforms(device, w, h);
-    if (!g_uniformsBuf) { lglog("ourCustomRender13: no uniforms buf"); return; }
+    if (!g_uniformsBuf) { lglog("ourCustomRender13: no uniforms buf"); LG_PASSTHROUGH(); }
     updateUniformsForFrame(w, h);
     R13TRACE("R13[%llu] pipeline+uniforms ready", callN);
 
@@ -1802,7 +1852,7 @@ static void ourCustomRender13(void *self, void *filter, void *layer, void *ctx,
                       lu.bezelWidth > 0.0f && lu.bezelWidth == lu.bezelWidth;
     if (!geometryOk) {
         int failures = __sync_add_and_fetch(&g_hostFailures[hostIndex], 1);
-        if (failures >= 3 && !g_hostDisabled[hostIndex]) {
+        if (failures >= 300 && !g_hostDisabled[hostIndex]) {
             g_hostDisabled[hostIndex] = true;
             lglog("renderer: host %s disabled for this session after %d unusable surfaces "
                   "(stock look for that surface, the tweak stays on)", hp->prefPrefix, failures);
@@ -1823,6 +1873,7 @@ static void ourCustomRender13(void *self, void *filter, void *layer, void *ctx,
         }
     }
 
+    lgRenderProven();
     R13TRACE("R13[%llu] before g_origGaussR13(%p)", callN, (void *)g_origGaussR13);
     if (g_inLegacyRender && g_origGaussR14) {
         g_origGaussR14(self, filter, layer, ctx, opacity, surface,
@@ -2627,10 +2678,11 @@ static void tweakInit(void) {
     }
 
     g_cmdBufOffset = LGResolve_MetalCmdBufOffset();
-    if (g_cmdBufOffset < 0)
-        lglog("init: command-buffer offset unresolved, filter registers but custom render pass is skipped");
-    else
-        lglog("init: MetalContext command-buffer offset = %#lx", (long)g_cmdBufOffset);
+    if (g_cmdBufOffset < 0) {
+        lglog("init: command-buffer offset unresolved, not activating (no ready marker, Control Center falls back to plain layers)");
+        return;
+    }
+    lglog("init: MetalContext command-buffer offset = %#lx", (long)g_cmdBufOffset);
 
     g_renderPipelines =
         new std::unordered_map<NSUInteger, id<MTLRenderPipelineState>>();

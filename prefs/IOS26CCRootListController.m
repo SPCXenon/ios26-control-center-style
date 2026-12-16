@@ -94,7 +94,7 @@ static NSArray<NSArray<NSString *> *> *LGLogEntries(void) {
 static NSString *LGFingerprint(void) {
     struct utsname info = {};
     uname(&info);
-    NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
+    NSString *version = [[NSBundle bundleForClass:IOS26CCRootListController.class] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
     NSArray *names = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:kLogDir error:NULL]
                          sortedArrayUsingSelector:@selector(compare:)];
     return [NSString stringWithFormat:@"iOS 26 CC Style %@\ndevice: %s\niOS: %@\nlog dir: %@\nlogs: %@\n",
@@ -230,13 +230,14 @@ static BOOL RunTool(NSArray<NSString *> *paths, NSArray<NSString *> *args) {
 // backboardd only loads tweaks when it starts, so the renderer needs it restarted.
 - (void)restartBackboardd {
     BOOL ok = RunTool(@[@"/var/jb/usr/bin/killall", @"/usr/bin/killall"], @[@"-9", @"backboardd"]);
-    if (!ok) {
-        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Could not restart backboardd"
-            message:@"killall was not found. Do a userspace reboot from Dopamine instead."
-            preferredStyle:UIAlertControllerStyleAlert];
-        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:a animated:YES completion:nil];
-    }
+    // Settings runs as mobile, so the signal may be refused even when killall starts: say what was done
+    // and what to do if the screen does not restart.
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:ok ? @"Restart requested" : @"Could not restart backboardd"
+        message:ok ? @"If the screen does not restart within a few seconds, do a userspace reboot from Dopamine instead."
+                   : @"killall was not found. Do a userspace reboot from Dopamine instead."
+        preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
 }
 
 - (void)viewLogs {
@@ -319,7 +320,16 @@ static BOOL RunTool(NSArray<NSString *> *paths, NSArray<NSString *> *args) {
         CFStringRef dom = CFSTR("com.xenon.ios26ccstyle");
         CFArrayRef keys = CFPreferencesCopyKeyList(dom, CFSTR("mobile"), kCFPreferencesAnyHost);
         if (keys) {
-            CFPreferencesSetMultiple(NULL, keys, dom, CFSTR("mobile"), kCFPreferencesAnyHost);
+            // Keep the value that remembers Liquid (Gl)ass's own Control Center setting: without it the
+            // tweak could never hand that surface back.
+            CFMutableArrayRef wipe = CFArrayCreateMutableCopy(NULL, 0, keys);
+            for (CFIndex i = CFArrayGetCount(wipe) - 1; i >= 0; i--) {
+                CFStringRef k = (CFStringRef)CFArrayGetValueAtIndex(wipe, i);
+                if (CFStringCompare(k, CFSTR("liquidass.originalControlCenter"), 0) == kCFCompareEqualTo)
+                    CFArrayRemoveValueAtIndex(wipe, i);
+            }
+            CFPreferencesSetMultiple(NULL, wipe, dom, CFSTR("mobile"), kCFPreferencesAnyHost);
+            CFRelease(wipe);
             CFRelease(keys);
         }
         CFPreferencesSynchronize(dom, CFSTR("mobile"), kCFPreferencesAnyHost);

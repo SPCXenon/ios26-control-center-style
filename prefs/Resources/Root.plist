@@ -514,7 +514,7 @@
 			<key>cell</key>
 			<string>PSSliderCell</string>
 			<key>default</key>
-			<real>0.2</real>
+			<real>0.15</real>
 			<key>defaults</key>
 			<string>com.xenon.ios26ccstyle</string>
 			<key>isSegmented</key>
@@ -1322,7 +1322,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>iOS 26 Control Center Style 0.4.17</string>
+			<string>iOS 26 Control Center Style 0.4.58</string>
 			<key>label</key>
 			<string>About</string>
 		</dict>

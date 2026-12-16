@@ -918,9 +918,9 @@ static void ApplyDecor(UIView *v, CGRect b, CGFloat radius) {
     }
 
     // style: only when a setting, the appearance or the corner shape changed
-    NSString *sig = [NSString stringWithFormat:@"%lu|%d|%d|%.0f|%.1f|%d|%d",
+    NSString *sig = [NSString stringWithFormat:@"%lu|%d|%d|%.0f|%.1f|%d|%d|%d",
                      (unsigned long)gGeneration, dark, circle, cap, radius, contrast,
-                     b.size.width > b.size.height * 1.5 || b.size.height > b.size.width * 1.5];
+                     b.size.width > b.size.height * 1.5 || b.size.height > b.size.width * 1.5, lowPower];
     if (![objc_getAssociatedObject(v, kSigKey) isEqualToString:sig]) {
         objc_setAssociatedObject(v, kSigKey, sig, OBJC_ASSOCIATION_COPY_NONATOMIC);
 
@@ -2667,7 +2667,11 @@ static void ScaleTo(UIView *v, NSString *key, double to, double damping, double 
 // Damping ratio = damping / (2 * sqrt(stiffness)): 0.83 under the finger (no overshoot while it is still
 // moving the tile), about 0.6 on release (one soft settle, as in the reference).
 static void MotionPress(UIView *v, double target, BOOL down) {
-    if (!MotionAllowed()) return;
+    if (!MotionAllowed()) {
+        // Motion went off while a finger was down: do not leave the tile held at its pressed scale.
+        [v.layer removeAnimationForKey:@"xc.press"];
+        return;
+    }
     if (down) ScaleTo(v, @"xc.press", target, 34, 420, YES);
     else ScaleTo(v, @"xc.press", 1.0, 19, 260, NO);   // the model value is 1, so the layer ends there
 }
@@ -3332,9 +3336,8 @@ static void (*orig_item_setHidden)(UIView *, SEL, BOOL);
 static void new_item_setHidden(UIView *self, SEL _cmd, BOOL hidden) {
     if (hidden && gEnabled && gStyleMenus) {
         UIView *content = self.superview;
-        if (content && objc_getAssociatedObject(content, kMenuOpenKey) &&
-            ![NSStringFromClass(self.class) isEqualToString:@"CCUIMenuModuleItemView"]) {
-            content = nil;   // only a list row is a footer candidate
+        if (content && !objc_getAssociatedObject(content, kMenuOpenKey)) {
+            content = nil;   // no card is up: a hide is the stock one and goes through
         }
         if (content) {
             BOOL lowest = YES;
@@ -3498,6 +3501,9 @@ static void AdoptMenuController(UIViewController *vc) {
         SEL sel = sel_registerName(list[i].sel);
         Method m = class_getInstanceMethod(c, sel);
         if (!m) continue;
+        // Inherited from a superclass that is already adopted: its entry is found by the walk in
+        // VCOrigIMP. Saving our own hook as the "original" would make the hook call itself.
+        if (method_getImplementation(m) == list[i].imp) continue;
         gVCOrig[[NSString stringWithFormat:@"%p|%s", (void *)c, list[i].sel]] = [NSValue valueWithPointer:(void *)method_getImplementation(m)];
         class_replaceMethod(c, sel, list[i].imp, method_getTypeEncoding(m));
     }
@@ -4013,8 +4019,15 @@ static void LayoutMenuContent(UIView *content) {
 // The list opens from the tile that is touched: where that tile is, at the moment of the touch, is where
 // the card comes out of. (The card's content view sits next to the tile's fill in one panel.)
 static void MenuNoteTouch(UIWindow *w, UIEvent *e) {
+    if (!gEnabled || !gStyleMenus || !gMenuContentClass) return;
     for (UITouch *t in e.allTouches) {
         if (t.phase != UITouchPhaseBegan) continue;
+        // only touches that land inside Control Center are of interest, not the home screen or lock screen
+        BOOL inCC = NO;
+        int up = 0;
+        for (UIView *a = t.view; a && up < 14; a = a.superview, up++)
+            if (strncmp(class_getName(object_getClass(a)), "CCUI", 4) == 0) { inCC = YES; break; }
+        if (!inCC) return;
         int depth = 0;
         for (UIView *a = t.view; a && depth < 10; a = a.superview, depth++) {
             for (UIView *s in a.subviews) {
@@ -4612,6 +4625,8 @@ static void CCAuditSoon(UIScrollView *sv) {
 }
 
 
+static NSHashTable<UIScrollView *> *gPagers;   // weak: the pagers whose pages we have moved
+
 static void ApplyPageScrollTo(UIScrollView *self, BOOL settle) {
     if (!gEnabled) return;
     // Closed control center / switched page: no scroll frames to decorate, and the display link work
@@ -4623,6 +4638,8 @@ static void ApplyPageScrollTo(UIScrollView *self, BOOL settle) {
         objc_setAssociatedObject(self, kPageScrollKey, flag, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (!flag.boolValue) return;
+    if (!gPagers) gPagers = [NSHashTable weakObjectsHashTable];
+    [gPagers addObject:self];
     CCAuditSoon(self);
 
     CGSize c = self.contentSize, b = self.bounds.size;
@@ -4723,6 +4740,23 @@ static void new_sv_nds(UIScrollView *self, SEL _cmd) {
 
 static void YieldControlCenterFromLiquidAss(void);
 
+// The page effect leaves model values on the pages (opacity, transform, group opacity). With the tweak
+// off nothing runs that would put them back, so they are reset here.
+static void ResetPages(void) {
+    for (UIScrollView *sv in gPagers.allObjects) {
+        NSMutableArray *pages = [NSMutableArray array];
+        CollectPages(sv, 0, pages);
+        for (UIView *p in pages) {
+            for (NSString *k in [p.layer animationKeys]) {
+                if ([k hasPrefix:@"xc."]) [p.layer removeAnimationForKey:k];
+            }
+            p.layer.opacity = 1.0f;
+            p.layer.transform = CATransform3DIdentity;
+            p.layer.allowsGroupOpacity = YES;
+        }
+    }
+}
+
 static void PrefsChanged(CFNotificationCenterRef center, void *observer, CFStringRef name,
                          const void *object, CFDictionaryRef userInfo) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -4730,7 +4764,13 @@ static void PrefsChanged(CFNotificationCenterRef center, void *observer, CFStrin
         if (!gEnabled) {
             // Off: put every view we styled back the way the system had it, even if it never lays
             // out again (an expanded module that stays on screen, say).
-            for (UIView *v in gTracked.allObjects) RestoreStock(v);
+            for (UIView *v in gTracked.allObjects) {
+                RestoreStock(v);
+                LiftSecondaryLabels(v, NO, 0);
+                RemoveBgBlur(v);
+                RemoveBgDim(v);
+            }
+            ResetPages();
             YieldControlCenterFromLiquidAss();
             return;
         }
