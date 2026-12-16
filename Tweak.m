@@ -1432,6 +1432,9 @@ static BOOL InHeaderChrome(UIView *v) {
     return NO;
 }
 
+static void MenuLog(NSString *line);
+static BOOL MenuCardActiveIn(UIView *v);
+
 static void SyncGlassIn(UIView *root, BOOL want, CGFloat radius, BOOL dark, int depth) {
     if (depth > 2) return;
     if (InHeaderChrome(root)) return;
@@ -1479,6 +1482,18 @@ static void SyncGlassIn(UIView *root, BOOL want, CGFloat radius, BOOL dark, int 
             // reference, where an off tile is clearly lighter and more vivid than the page around it.
             g.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.01 + 0.05 * gGlass];
             [g attachFilter];
+            // A collapsed tile's glass is fully visible. The tile chain from a phone showed the Wi-Fi tile's
+            // glass at alpha 0 (the Flashlight tile's at 1), so those tiles had no blur at all once their
+            // card had been up. Nothing but a list card or an expanded panel may take it away.
+            if (want && root.bounds.size.height < 240.0 && !MenuCardActiveIn(root) &&
+                (g.alpha < 0.99 || g.layer.opacity < 0.99) && ![g.layer animationForKey:@"opacity"]) {
+                static int healLogs = 0;
+                if (healLogs++ < 12)
+                    MenuLog([NSString stringWithFormat:@"glass alpha healed in %@ %@ alpha=%.2f opacity=%.2f\n",
+                             NSStringFromClass(root.class), NSStringFromCGSize(root.bounds.size), g.alpha, g.layer.opacity]);
+                g.alpha = 1.0;
+                g.layer.opacity = 1.0;
+            }
             if (!s.hidden) s.hidden = YES;
             continue;
         }
@@ -2174,6 +2189,7 @@ static void DumpTileChain(UIView *tile) {
     if (!gDebugDump) return;
     NSString *tag = nil;
     if (LGIsSliderClass(tile.class)) tag = @"slider";
+    else if ([NSStringFromClass(tile.class) isEqualToString:@"CCUIContentModuleContentContainerView"]) tag = @"2x2";   // Now Playing and the other big tiles
     else {
         UILabel *lab = FirstLabel(tile, 0);
         if (lab && ([lab.text isEqualToString:@"Wi-Fi"] || [lab.text isEqualToString:@"Flashlight"])) tag = lab.text;
@@ -2202,6 +2218,12 @@ static void DumpTileChain(UIView *tile) {
         ChainLine(acc, c, (int)(chain.count - 1 - i), tile);
         if (i == 0) { for (UIView *s in c.subviews) ChainLine(acc, s, (int)chain.count, tile); }
         else { for (UIView *s in c.subviews) if (s != chain[i - 1]) ChainLine(acc, s, (int)(chain.count - i), tile); }
+    }
+    if ([tag isEqualToString:@"2x2"]) {   // two levels down: the media module's own background and card
+        for (UIView *s in tile.subviews) for (UIView *g in s.subviews) {
+            ChainLine(acc, g, 8, tile);
+            for (UIView *h in g.subviews) ChainLine(acc, h, 10, tile);
+        }
     }
     NSMutableString *all = [NSMutableString string];
     for (NSString *k in [bufs.allKeys sortedArrayUsingSelector:@selector(compare:)]) [all appendString:bufs[k]];
@@ -2504,6 +2526,7 @@ static void ApplyStyle(UIView *v, CCKind kind) {
     // the page-high container behind a page of tiles has no rim: each tile draws its own
     if ((kind == CCKindContainer || kind == CCKindModuleFill) && v.window && lgIsPageHigh(b.size.height, v.window.bounds.size.height)) decorOn = NO;
     if (kind == CCKindSlider) { DumpViewOnce(v, r, "slider"); DumpTileChain(v); }
+    if (kind == CCKindContainer && b.size.width > 100.0 && b.size.width < 200.0 && fabs(b.size.width - b.size.height) < 12.0) DumpTileChain(v);
     if ((kind == CCKindContainer || kind == CCKindModuleFill) && HoldsSliderOfSameShape(v, 0)) decorOn = NO;
     if (decorOn) ApplyDecor(v, b, r);
     else HideDecor(v);
