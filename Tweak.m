@@ -156,7 +156,7 @@ static void LoadPrefs(void) {
     // the wallpaper so the colour behind it comes through.
     gRim           = (CGFloat)PrefDouble(@"rimIntensity", 0.45, 0.0, 1.0);
     gRimWidth      = (CGFloat)PrefDouble(@"rimWidth", 0.7, 0.3, 2.5);
-    gSpecLen       = (CGFloat)PrefDouble(@"specularLength", 0.4, 0.0, 1.0);
+    gSpecLen       = (CGFloat)PrefDouble(@"specularLength", 0.2, 0.0, 1.0);
     gSpecStyle     = (NSInteger)PrefDouble(@"specularStyle", 1, 0, 1);
     gSheen         = (CGFloat)PrefDouble(@"sheen", 0.035, 0.0, 0.2);
     gTint          = (CGFloat)PrefDouble(@"fillTint", 0.0, 0.0, 0.3);
