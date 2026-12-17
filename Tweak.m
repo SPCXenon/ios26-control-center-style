@@ -2417,6 +2417,24 @@ static void ReportStyle(UIView *v, LGProfile p, CGFloat radius, BOOL glass, BOOL
     [acc setString:@""];
 }
 
+// Inside a big tile the stock views clip with their own corner radius (Now Playing: the media container,
+// its blur layer, the material at 28.5) while the tile and its glass use ours (25.3 here). Two different
+// corner shapes one on top of the other read as an extra outline at every corner, so every full-size
+// clipping view inside the tile takes the tile's radius.
+static void MatchInnerRadii(UIView *tile, UIView *root, CGFloat r, int depth) {
+    if (depth > 3) return;
+    for (UIView *s in root.subviews) {
+        if ([s isKindOfClass:XCGlassView.class]) continue;
+        CGSize a = s.bounds.size, t = tile.bounds.size;
+        BOOL full = a.width >= t.width * 0.9 && a.height >= t.height * 0.9;
+        if (full && s.layer.masksToBounds && s.layer.cornerRadius > 0.5 && fabs(s.layer.cornerRadius - r) > 0.3) {
+            s.layer.cornerCurve = gContinuous ? kCACornerCurveContinuous : kCACornerCurveCircular;
+            s.layer.cornerRadius = r;
+        }
+        MatchInnerRadii(tile, s, r, depth + 1);
+    }
+}
+
 static void ApplyStyle(UIView *v, CCKind kind) {
     EnsureMenuItemHooks();
     PruneStrayGlass(v.window);
@@ -2498,6 +2516,9 @@ static void ApplyStyle(UIView *v, CCKind kind) {
 
     layer.cornerCurve   = gContinuous ? kCACornerCurveContinuous : kCACornerCurveCircular;
     layer.cornerRadius  = r;
+    if ((kind == CCKindModule || kind == CCKindContainer || kind == CCKindModuleFill) &&
+        b.size.width >= 100.0 && b.size.width < 200.0 && fabs(b.size.width - b.size.height) < 12.0)
+        MatchInnerRadii(v, v, r, 0);
     layer.masksToBounds = YES;
     layer.borderWidth   = 0.0;
 
