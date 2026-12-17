@@ -3804,10 +3804,10 @@ static void LayoutMenuContent(UIView *content) {
     NSMutableArray<UIView *> *chain = [NSMutableArray array];   // scroll view up to (not including) the content
     for (UIView *v = sc; v && v != content; v = v.superview) [chain addObject:v];
     list = chain.count ? chain.lastObject : nil;
-    // the stock header (module icon, title, toggle) stays: the reference keeps it, so the
-    // list starts below it. 44 pt is the reference row height for icon + title + toggle.
-    const CGFloat headerH = 44.0;
-    const CGFloat top = headerH + 8.0, footerH = 48.0, bottomPad = 6.0;
+    // No header: the iOS 27 Wi-Fi, Bluetooth and AirDrop lists (reference recordings) are rows and nothing
+    // else, the first row starting a few points under the top edge. The module icon, title and status
+    // line of the stock card are hidden with the rest of its chrome.
+    const CGFloat top = 10.0, footerH = 48.0, bottomPad = 6.0;
     // the card is as high as its list needs (rows, the footer, a little air) from the first layout on, not the
     // stock card's height, so it does not grow after it has opened; its top sits at the tile it came out of
     CGFloat Hc = H, oy = 0.0, needH = 0.0;
@@ -3828,7 +3828,7 @@ static void LayoutMenuContent(UIView *content) {
         }
         CGFloat rows = MAX(vis, 2) * MAX(rh, 54.0);   // reference rows are ~54 pt, not 58
         CGFloat need = top + rows + 8.0 + (footer ? footerH + bottomPad : bottomPad);
-        needH = MAX(190.0, MIN(MIN(504.0, ws.height * 0.62), ceil(need)));
+        needH = MAX(112.0, MIN(MIN(504.0, ws.height * 0.62), ceil(need)));
         Hc = MIN(H, needH);
     }
     if (!CGRectIsNull(src)) oy = MAX(0.0, MIN(H - Hc, floor(CGRectGetMinY(src) - pwY - 6.0)));
@@ -3899,15 +3899,6 @@ static void LayoutMenuContent(UIView *content) {
         for (UIView *v in chain) if (v != sc) [holders addObject:v];
         for (UIView *h in holders) for (UIView *s in h.subviews) {
             if ([chain containsObject:s] || s == footer || [thin containsObject:s] || [s isKindOfClass:UIActivityIndicatorView.class]) continue;
-            // The reference keeps the module header: the icon, the title and the status line. They are
-            // stock views near the top of the content (UILabel "Bluetooth", a status UILabel and a
-            // CCUIControlTemplateView holding the glyph) and used to be swept up with the chrome.
-            if (s.frame.origin.y < H * 0.35) {
-                NSString *sn = NSStringFromClass(s.class);
-                BOOL isHeader = [s isKindOfClass:UILabel.class] ||
-                                [sn isEqualToString:@"CCUIControlTemplateView"];
-                if (isHeader) { s.hidden = NO; continue; }
-            }
             MenuHide(content, s);
         }
     }
