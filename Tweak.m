@@ -1484,7 +1484,7 @@ static void SyncGlassIn(UIView *root, BOOL want, CGFloat radius, BOOL dark, int 
             NSUInteger si = [sib indexOfObject:s], gi = [sib indexOfObject:g];
             if (g.superview != root || gi == NSNotFound || gi != si + 1) [root insertSubview:g aboveSubview:s];
             if (!CGRectEqualToRect(g.frame, s.frame)) g.frame = s.frame;
-            g.layer.cornerCurve = kCACornerCurveContinuous;
+            g.layer.cornerCurve = (gContinuous ? kCACornerCurveContinuous : kCACornerCurveCircular);
             g.layer.cornerRadius = radius;
             g.layer.masksToBounds = YES;
             g.glassRadius = radius;
@@ -1738,7 +1738,7 @@ static void SyncOwnGlass(UIView *v, CGFloat radius, BOOL dark, BOOL want, BOOL s
     if (slider) ClearSliderTrack(v, YES);
     if (g.superview != v || [v.subviews indexOfObject:g] != 0) [v insertSubview:g atIndex:0];
     if (!CGRectEqualToRect(g.frame, v.bounds)) g.frame = v.bounds;
-    g.layer.cornerCurve = kCACornerCurveContinuous;
+    g.layer.cornerCurve = (gContinuous ? kCACornerCurveContinuous : kCACornerCurveCircular);
     g.layer.cornerRadius = radius;
     g.layer.masksToBounds = YES;
     g.glassRadius = radius;
@@ -4000,13 +4000,13 @@ static void LayoutMenuContent(UIView *content) {
         }
         if (!CGRectEqualToRect(mc.frame, start)) mc.frame = start;
         (void)openingNow;
-        mc.layer.cornerCurve = kCACornerCurveContinuous;
+        mc.layer.cornerCurve = (gContinuous ? kCACornerCurveContinuous : kCACornerCurveCircular);
         mc.layer.cornerRadius = r;
         XCGlassView *g = nil;
         for (UIView *s in mc.subviews) if ([s isKindOfClass:XCGlassView.class]) g = (XCGlassView *)s;
         if (g) {
             if (!CGRectEqualToRect(g.frame, mc.bounds)) g.frame = mc.bounds;   // follows the start rect
-            g.layer.cornerCurve = kCACornerCurveContinuous;
+            g.layer.cornerCurve = (gContinuous ? kCACornerCurveContinuous : kCACornerCurveCircular);
             g.layer.cornerRadius = r;
             g.layer.masksToBounds = YES;
             g.glassRadius = r;
@@ -4033,7 +4033,8 @@ static void LayoutMenuContent(UIView *content) {
                     CGSize z = s2.bounds.size;
                     if (fabs(z.width - cr.size.width) > 3.0 || fabs(z.height - cr.size.height) > 3.0) continue;
                     if (!s2.layer.masksToBounds || s2.layer.cornerRadius < 0.5) continue;
-                    if (![s2.layer.cornerCurve isEqual:kCACornerCurveContinuous]) s2.layer.cornerCurve = kCACornerCurveContinuous;
+                    NSString *cv = gContinuous ? kCACornerCurveContinuous : kCACornerCurveCircular;
+                    if (![s2.layer.cornerCurve isEqual:cv]) s2.layer.cornerCurve = cv;
                     if (fabs(s2.layer.cornerRadius - r) > 0.05) s2.layer.cornerRadius = r;
                 }
             }
