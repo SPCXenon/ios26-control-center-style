@@ -4012,7 +4012,7 @@ static void LayoutMenuContent(UIView *content) {
             g.glassRadius = r;
             g.glassDark = dark;
             // a menu is frosted, not clear: what is behind it (the tiles) shows only as a soft tone, never as shapes
-            g.backgroundColor = dark ? [UIColor colorWithWhite:0.10 alpha:0.42] : [UIColor colorWithWhite:0.96 alpha:0.46];
+            g.backgroundColor = dark ? [UIColor colorWithWhite:0.10 alpha:0.72] : [UIColor colorWithWhite:0.96 alpha:0.74];
             [g attachFilter];
         }
         ApplyDecor(mc, mc.bounds, r);
@@ -4021,6 +4021,29 @@ static void LayoutMenuContent(UIView *content) {
             if (e) e.opacity = 0.35;   // reference: a hairline, not a bevel
             const void *soft[] = { kSheenKey, kHotTLKey, kHotBRKey, kStreakKey };
             for (size_t i = 0; i < 4; i++) { CALayer *l = objc_getAssociatedObject(mc, soft[i]); if (l) l.opacity = 0.3; }
+        }
+        {   // any other clipping view the size of the card takes the card's corner (radius and curve): two
+            // different corners one over the other read as a second outline at the bottom of the card
+            UIView *cardRoot = panel.superview.superview ?: panel.superview ?: panel;
+            NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:cardRoot];
+            for (NSUInteger i = 0; i < q.count && i < 80; i++) {
+                for (UIView *s2 in q[i].subviews) {
+                    [q addObject:s2];
+                    if (s2 == mc || [s2 isKindOfClass:XCGlassView.class] || s2.superview == mc) continue;
+                    CGSize z = s2.bounds.size;
+                    if (fabs(z.width - cr.size.width) > 3.0 || fabs(z.height - cr.size.height) > 3.0) continue;
+                    if (!s2.layer.masksToBounds || s2.layer.cornerRadius < 0.5) continue;
+                    if (![s2.layer.cornerCurve isEqual:kCACornerCurveContinuous]) s2.layer.cornerCurve = kCACornerCurveContinuous;
+                    if (fabs(s2.layer.cornerRadius - r) > 0.05) s2.layer.cornerRadius = r;
+                }
+            }
+            static int menuDumps;
+            if (menuDumps < 2) {
+                menuDumps++;
+                NSMutableString *d = [NSMutableString stringWithFormat:@"menu layers (card %@ r=%.1f):\n", NSStringFromCGRect(cr), r];
+                DumpLayerShapes(d, cardRoot.layer, 0, 7);
+                MenuLog(d);
+            }
         }
         if (!gMenuPanels) gMenuPanels = [NSHashTable weakObjectsHashTable];
         [gMenuPanels addObject:panel];
