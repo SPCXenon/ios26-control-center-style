@@ -4482,19 +4482,19 @@ static void SchedulePageSettle(UIScrollView *self) {
 }
 
 // The first layout of the pager is what the first page is styled in, while Control Center is still
-// sizing it. Style the tracked views again once the open animation has run (twice: the spring can
-// still be settling at the first delay). Runs once per pager view.
+// sizing it. Style the tracked views again once the open animation has run (four passes: the spring can
+// still be settling at the early ones). Runs once per pager view.
 static const void *kStyleSettleKey = &kStyleSettleKey;
 static void ScheduleStyleSettle(UIScrollView *sv) {
     if (objc_getAssociatedObject(sv, kStyleSettleKey)) return;
     objc_setAssociatedObject(sv, kStyleSettleKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     __weak UIScrollView *wsv = sv;
-    const double delays[] = { 0.35, 1.10 };
-    for (int i = 0; i < 2; i++) {
+    const double delays[] = { 0.04, 0.16, 0.45, 1.10 };   // the first lands while the open animation still runs
+    for (int i = 0; i < 4; i++) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[i] * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             if (!wsv) return;
-            if (i == 1) objc_setAssociatedObject(wsv, kStyleSettleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (i == 3) objc_setAssociatedObject(wsv, kStyleSettleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             CaptureBackdropLuminance(wsv.window);   // what the tiles are actually over
             RestyleTrackedGeom();
             PerfFlush();
