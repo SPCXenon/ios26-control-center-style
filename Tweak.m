@@ -2453,9 +2453,12 @@ static void MatchInnerRadii(UIView *tile, UIView *root, CGFloat r, int depth) {
         if ([s isKindOfClass:XCGlassView.class]) continue;
         CGSize a = s.bounds.size, t = tile.bounds.size;
         BOOL full = a.width >= t.width * 0.9 && a.height >= t.height * 0.9;
-        if (full && s.layer.masksToBounds && s.layer.cornerRadius > 0.5 && fabs(s.layer.cornerRadius - r) > 0.3) {
-            s.layer.cornerCurve = gContinuous ? kCACornerCurveContinuous : kCACornerCurveCircular;
-            s.layer.cornerRadius = r;
+        if (full && s.layer.masksToBounds && s.layer.cornerRadius > 0.5) {
+            // same radius is not enough: a circular 21 pt corner under a continuous 21 pt one sticks out as an
+            // extra corner, so the curve is matched as well
+            NSString *curve = gContinuous ? kCACornerCurveContinuous : kCACornerCurveCircular;
+            if (![s.layer.cornerCurve isEqual:curve]) s.layer.cornerCurve = curve;
+            if (fabs(s.layer.cornerRadius - r) > 0.05) s.layer.cornerRadius = r;
         }
         MatchInnerRadii(tile, s, r, depth + 1);
     }
