@@ -1246,13 +1246,20 @@ static void ApplyBackground(UIView *v) {
 // it replaces is hidden. The renderer announces itself with a marker file; without it
 // the plain CALayer look is used.
 
+static CFTimeInterval gReadyLast = -100.0;
+static BOOL gReadyCached = NO;
+static void RestyleTrackedGeom(void);
+
 static BOOL GlassRendererReady(void) {
-    static CFTimeInterval last = -100.0;
-    static BOOL ready = NO;
+    CFTimeInterval *lastp = &gReadyLast;
+    BOOL *readyp = &gReadyCached;
+    CFTimeInterval last = *lastp;
+    BOOL ready = *readyp;
     CFTimeInterval now = CACurrentMediaTime();
     if (now - last > 2.0) {
-        last = now;
+        *lastp = now;
         ready = LGDiagnosticsMarkerExists(@"xenonglass-ready");
+        *readyp = ready;
     }
     return ready;
 }
@@ -1401,6 +1408,10 @@ static void GlassParametersReloaded(CFNotificationCenterRef c, void *o, CFString
     dispatch_async(dispatch_get_main_queue(), ^{
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
+        // the renderer just came up: forget a cached "not ready" and restyle what is on screen, so a
+        // Control Center opened before registration finished gets its glass without a touch
+        gReadyLast = -100.0;
+        RestyleTrackedGeom();
         for (XCGlassView *g in gGlassViews.allObjects) [g reloadFilter];
         [CATransaction commit];
     });
