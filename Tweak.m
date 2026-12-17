@@ -2196,6 +2196,18 @@ static void ChainLine(NSMutableString *out, UIView *v, int indent, UIView *mark)
      objc_getAssociatedObject(v, kOwnGlassKey) ? 1 : 0];
 }
 
+// Every layer under a tile with its own shape: a corner that no view in the dump explains is a layer's.
+static void DumpLayerShapes(NSMutableString *acc, CALayer *l, int depth, int maxDepth) {
+    BOOL shaped = l.cornerRadius > 0.01 || l.shadowOpacity > 0.01 || l.borderWidth > 0.01 || l.mask;
+    if (shaped || depth == 0)
+        [acc appendFormat:@"%*s[L] %@ '%@' {{%.1f,%.1f},{%.1f,%.1f}} r=%.1f clip=%d op=%.2f hid=%d shadow=%.2f/%.1f border=%.1f mask=%d\n",
+         depth * 2, "", NSStringFromClass(l.class), l.name ?: @"", l.frame.origin.x, l.frame.origin.y,
+         l.frame.size.width, l.frame.size.height, l.cornerRadius, l.masksToBounds, l.opacity, l.hidden,
+         l.shadowOpacity, l.shadowRadius, l.borderWidth, l.mask != nil];
+    if (depth >= maxDepth) return;
+    for (CALayer *s in l.sublayers) DumpLayerShapes(acc, s, depth + 1, maxDepth);
+}
+
 static void DumpTileChain(UIView *tile) {
     if (!gDebugDump) return;
     NSString *tag = nil;
@@ -2235,6 +2247,9 @@ static void DumpTileChain(UIView *tile) {
             ChainLine(acc, g, 8, tile);
             for (UIView *h in g.subviews) ChainLine(acc, h, 10, tile);
         }
+        UIView *up = tile.superview.superview ?: tile.superview;   // the stock shapes around the tile
+        [acc appendString:@"layers from the tile's grandparent:\n"];
+        DumpLayerShapes(acc, up.layer, 0, 7);
     }
     NSMutableString *all = [NSMutableString string];
     for (NSString *k in [bufs.allKeys sortedArrayUsingSelector:@selector(compare:)]) [all appendString:bufs[k]];
