@@ -49,7 +49,6 @@ static CGFloat gRimMul;        // rim brightness multiplier (clearer glass = bri
 static CGFloat gInner, gHot;   // inner edge glow 0…1, corner highlight 0…0.3
 static CGFloat gReflect;       // reflectivity of the glass (specular rim, sheen, streak, highlights) 0…1
 static CGFloat gEdgeDark;      // iOS 27-style darkened edge 0…1
-static CGFloat gDisp;          // chromatic fringe on the rim 0…1
 static CGFloat gBgDim;         // extra darkening of the page behind Control Center (reference: white screen -> 88/255)
 static CGFloat gBgBlur;        // full-screen backdrop blur: 1 = stock, lower = clearer
 static BOOL    gRefract;       // real refraction glass via the backboardd renderer
@@ -172,7 +171,6 @@ static void LoadPrefs(void) {
     gBgDim         = (CGFloat)PrefDouble(@"bgDim", 0.65, 0.0, 0.9);
     // one chromatic dispersion control: the colour fringe on the rim here, the fringing at the refracting
     // edge in the glass renderer (backboardd reads the same key). The old rim-only key still seeds it.
-    gDisp          = (CGFloat)PrefDouble(@"chromaDispersion", PrefDouble(@"dispersion", 0.5, 0.0, 1.0) * 0.7, 0.0, 1.0);
     gDebugDump     = PrefBool(@"debugDump", YES);   // on by default: a report is what a bug report needs
     gIsoDecor      = PrefBool(@"isoDecor", YES);
     gIsoGlass      = PrefBool(@"isoGlass", YES);
@@ -578,17 +576,28 @@ static BOOL KindEnabled(CCKind kind) {
     return YES;
 }
 
+static CGFloat gSmallRadius;   // radius of the small round buttons, learnt as they are styled
+
 static CGFloat TargetRadius(CCKind kind, CGSize size) {
     CGFloat half = MIN(size.width, size.height) / 2.0;
     switch (kind) {
-        case CCKindRound:  return half;
+        case CCKindRound:
+            if (half >= 27.0 && half <= 45.0) gSmallRadius = half;
+            return half;
         case CCKindSlider: return gSliderCapsule ? half : MIN(half, gMaxRadius);
         default: {
-            // a 2 x 2 tile (about 142 x 142) has a radius setting of its own
+            // a 2 x 2 tile (about 142 x 142) rounds like the round buttons; its own setting can only lower that
             BOOL big = size.width >= 100.0 && size.height >= 100.0 && size.width < 200.0 && fabs(size.width - size.height) < 12.0;
-            return MIN(half, big ? gMaxRadiusBig : gMaxRadius);
+            if (!big) return MIN(half, gMaxRadius);
+            return MIN(half, gSmallRadius > 0 ? MIN(gSmallRadius, gMaxRadiusBig) : gMaxRadiusBig);
         }
     }
+}
+
+// Full circles and capsules take a true circular curve, everything else follows the setting.
+static CALayerCornerCurve GlassCurve(CGSize size, CGFloat radius) {
+    BOOL fullRound = radius >= MIN(size.width, size.height) / 2.0 - 1.5;
+    return gContinuous && !fullRound ? kCACornerCurveContinuous : kCACornerCurveCircular;
 }
 
 static const void *kEdgesKey = &kEdgesKey;   // one 9-slice image: rim, bevel, dark outline, inner glow
@@ -618,22 +627,6 @@ static CAGradientLayer *EnsureGradient(UIView *v, const void *key, NSString *nam
     return l;
 }
 
-static UIColor *RimUI(CGFloat alpha) {
-    return [gRimColor colorWithAlphaComponent:MAX(0.0, MIN(1.0, alpha))];
-}
-
-// Rim colour with a slight cool / warm fringe (glass chromatic dispersion).
-static UIColor *RimUID(CGFloat alpha, int warm) {
-    CGFloat r = 1, g = 1, b = 1, a = 1;
-    [gRimColor getRed:&r green:&g blue:&b alpha:&a];
-    CGFloat k = 0.55 * gDisp;
-    CGFloat tr = warm > 0 ? 1.0 : 0.70;
-    CGFloat tg = warm > 0 ? 0.82 : 0.90;
-    CGFloat tb = warm > 0 ? 0.68 : 1.00;
-    return [UIColor colorWithRed:r + (tr - r) * k green:g + (tg - g) * k blue:b + (tb - b) * k
-                           alpha:MAX(0.0, MIN(1.0, alpha))];
-}
-
 // System appearance of the view (Control Center follows light/dark mode).
 static BOOL IsDarkUI(UIView *v) {
     UIUserInterfaceStyle st = v.window.traitCollection.userInterfaceStyle;
@@ -641,183 +634,89 @@ static BOOL IsDarkUI(UIView *v) {
     return st != UIUserInterfaceStyleLight;
 }
 
-// --- Edge image ---------------------------------------------------------------
-// Everything that traces the glass outline is drawn ONCE into a tiny bitmap and shown
-// through a single plain layer using a 9-slice (contentsCenter). That replaces five
-// gradient layers with masks (offscreen passes every frame) per view, and resizing a
-// module during the expand animation costs nothing: only the layer frame changes.
+// --- Rim ----------------------------------------------------------------------
+// Every ring of the edge is a gradient masked by a plain layer border that carries the tile's own corner
+// radius and curve, so the rim can never trace a different corner than the tile. The recipe (specular lobes
+// along the top and bottom, a glow in their middle, a thin dark edge) follows dylv's Liquid (Gl)ass
+// (CC BY-NC 4.0), written anew here.
+enum { RimInner, RimDark, RimSpec, RimGlow, RimCount };
 
-// A stroked ring whose strength follows one axis: c0 at the start, c1 and c2 in between, c3 at the end,
-// reached after `f` of the way. Vertical: strong along the top and bottom edges, weak down the sides (the
-// reference's specular). Horizontal: the other way round (its dark outline sits on the sides).
-static void StrokeEnds(CGContextRef c, CGSize size, CGFloat radius, CGFloat inset, CGFloat width,
-                       UIColor *c0, UIColor *c1, UIColor *c2, UIColor *c3, BOOL horizontal, CGFloat fade) {
-    CGRect r = CGRectInset(CGRectMake(0, 0, size.width, size.height), inset + width / 2.0, inset + width / 2.0);
-    if (r.size.width <= 0 || r.size.height <= 0) return;
-    UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:r
-                                                 cornerRadius:MAX(0.0, radius - inset - width / 2.0)];
-    CGContextSaveGState(c);
-    CGContextAddPath(c, p.CGPath);
-    CGContextSetLineWidth(c, width);
-    CGContextReplacePathWithStrokedPath(c);
-    CGContextClip(c);
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    NSArray *cols = @[(__bridge id)c0.CGColor, (__bridge id)c1.CGColor,
-                      (__bridge id)c2.CGColor, (__bridge id)c3.CGColor];
-    CGFloat span = horizontal ? size.width : size.height;
-    CGFloat f = MAX(0.05, MIN(0.49, fade / span));
-    const CGFloat loc[4] = { 0.0, f, 1.0 - f, 1.0 };
-    CGGradientRef g = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)cols, loc);
-    CGPoint e = horizontal ? CGPointMake(size.width, 0) : CGPointMake(0, size.height);
-    CGContextDrawLinearGradient(c, g, CGPointZero, e, kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
-    CGGradientRelease(g);
-    CGColorSpaceRelease(cs);
-    CGContextRestoreGState(c);
+static void LayoutRim(CALayer *edges, CALayer *host, CGSize size, CGFloat radius, CGFloat scale) {
+    CGFloat shortSide = MIN(size.width, size.height);
+    if (edges.sublayers.count != RimCount || shortSide <= 0) return;
+    radius = MIN(radius, shortSide / 2.0);
+    CALayerCornerCurve curve = radius >= shortSide / 2.0 - 1.5 ? kCACornerCurveCircular : host.cornerCurve;
+    BOOL wide = size.width > size.height * 1.5 || size.height > size.width * 1.5;
+    for (int i = 0; i < RimCount; i++) {
+        CAGradientLayer *ring = (CAGradientLayer *)edges.sublayers[i];
+        CGFloat inset = i == RimSpec || i == RimGlow ? 0.5 / scale : 0.0;
+        CGRect r = CGRectInset(CGRectMake(0, 0, size.width, size.height), inset, inset);
+        ring.frame = r;
+        CALayer *mask = ring.mask;
+        mask.frame = CGRectMake(0, 0, r.size.width, r.size.height);
+        mask.cornerRadius = MAX(0.0, radius - inset);
+        mask.cornerCurve = curve;
+        mask.maskedCorners = host.maskedCorners;
+        mask.borderWidth = i == RimInner ? 4.0 : i == RimDark ? 0.6 : i == RimGlow ? 1.0 : gRimWidth;
+    }
+    // "Specular length": how far the highlight runs down the sides, shorter on long tiles
+    CGFloat run = radius * (0.12 + 1.88 * gSpecLen);
+    if (wide) run = MIN(run, 24.0);
+    CGFloat f = MAX(0.02, MIN(0.45, run / size.height));
+    ((CAGradientLayer *)edges.sublayers[RimSpec]).locations =
+        @[@0.0, @(f * 0.25), @(f * 0.5), @(f * 0.75), @(f), @(1.0 - f), @(1.0 - f * 0.75), @(1.0 - f * 0.5), @(1.0 - f * 0.25), @1.0];
 }
 
-// A stroked ring whose strength follows the diagonal from the top left to the bottom right: c0 at the
-// top-left corner, c1 and c2 in between, c3 at the bottom-right corner, each reached `fade` points along
-// the outline from its corner. Light from the top left: those two corners shine, the other two do not.
-static void StrokeDiag(CGContextRef c, CGSize size, CGFloat radius, CGFloat inset, CGFloat width,
-                       UIColor *c0, UIColor *c1, UIColor *c2, UIColor *c3, CGFloat fade) {
-    CGRect r = CGRectInset(CGRectMake(0, 0, size.width, size.height), inset + width / 2.0, inset + width / 2.0);
-    if (r.size.width <= 0 || r.size.height <= 0) return;
-    UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:r
-                                                 cornerRadius:MAX(0.0, radius - inset - width / 2.0)];
-    CGContextSaveGState(c);
-    CGContextAddPath(c, p.CGPath);
-    CGContextSetLineWidth(c, width);
-    CGContextReplacePathWithStrokedPath(c);
-    CGContextClip(c);
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    NSArray *cols = @[(__bridge id)c0.CGColor, (__bridge id)c1.CGColor,
-                      (__bridge id)c2.CGColor, (__bridge id)c3.CGColor];
-    CGFloat f = MAX(0.02, MIN(0.24, fade / (2.0 * size.width)));
-    const CGFloat loc[4] = { 0.0, f, 1.0 - f, 1.0 };
-    CGGradientRef g = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)cols, loc);
-    CGContextDrawLinearGradient(c, g, CGPointZero, CGPointMake(size.width, size.height),
-                                kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
-    CGGradientRelease(g);
-    CGColorSpaceRelease(cs);
-    CGContextRestoreGState(c);
+static NSArray *RimColors(const CGFloat *alphas, int count, CGFloat k, UIColor *color) {
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:count];
+    for (int i = 0; i < count; i++)
+        [out addObject:(id)[color colorWithAlphaComponent:MAX(0.0, MIN(1.0, alphas[i] * k))].CGColor];
+    return out;
 }
 
-static NSCache<NSString *, UIImage *> *gEdgeCache;
-static NSUInteger gEdgeCacheGen;
-
-static UIImage *EdgeImage(CGFloat cap, CGFloat radius, BOOL dark, CGFloat scale, BOOL wide) {
-    if (!gEdgeCache) gEdgeCache = [NSCache new];
-    if (gEdgeCacheGen != gGeneration) { [gEdgeCache removeAllObjects]; gEdgeCacheGen = gGeneration; }
-    BOOL contrast = IncreaseContrastOn();   // part of the cache key: the same shape, a stronger edge
-    NSString *key = [NSString stringWithFormat:@"%.0f|%.1f|%d|%.0f|%d|%ld|%d", cap, radius, dark, scale, contrast, (long)gSpecStyle, wide];
-    UIImage *img = [gEdgeCache objectForKey:key];
-    if (img) return img;
-
-    CGFloat S = 2.0 * cap + 2.0;
-    CGSize size = CGSizeMake(S, S);
-    CGFloat rs   = gReflect * 2.0;
-    // the refracted edge is bright and busy: the highlight over it needs a little more to stay readable
-    CGFloat rimE = MIN(1.0, gRim * gRimMul) * (contrast ? 1.35 : 1.0) * (gRefract ? 1.25 : 1.0);
-    // a long, low tile (2 x 1, 3 x 1, a slider) has a corner radius as big as half its height: the highlight there
-    // is shorter and softer than on a square tile
-    if (wide) rimE *= 0.65;
-    CGFloat pk   = MIN(1.0, 0.6 + 0.4 * rs);
-    CGFloat specFade = MAX(1.0, MIN(cap, radius * (0.12 + 1.88 * gSpecLen)));   // how far the highlight runs down the sides
-    if (wide) specFade = MAX(1.0, MIN(specFade, 24.0));
-    BOOL wantOutline = gEdgeDark > 0.001;
-    CGFloat olW = 0.5;                                   // the dark outline: the outermost half point
-    CGFloat rimInset = wantOutline ? olW : 0.0;
-
-    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat];
-    fmt.scale = scale;
-    fmt.opaque = NO;
-    UIGraphicsImageRenderer *rend = [[UIGraphicsImageRenderer alloc] initWithSize:size format:fmt];
-    img = [rend imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        CGContextRef c = ctx.CGContext;
-
-        // Measured on the reference (iOS 26 on a black and on a grey page, tile interior flat):
-        //  - a hairline of about 0.7 pt along the top and the bottom edge, near white, about 0.45 of white
-        //    on a dark tile and clipped on a bright one; a quarter of that down the sides,
-        //  - behind it an inner glow that dies away in about 5 pt, again on the top and the bottom only,
-        //  - on the sides, one dark pixel just outside the highlight (half the page brightness).
-        if (gInner > 0.02) {
-            const CGFloat gw[4] = { 1.2, 2.4, 3.6, 5.0 };
-            const CGFloat ga[4] = { 0.040, 0.024, 0.020, 0.026 };
-            for (int i = 0; i < 4; i++) {
-                CGFloat a = ga[i] * gInner / 0.15 * (contrast ? 1.35 : 1.0);
-                StrokeEnds(c, size, radius, rimInset, gw[i], RimUI(a), RimUI(a * 0.12), RimUI(a * 0.12), RimUI(a), NO, radius);
-            }
+static void StyleRim(CALayer *edges, BOOL wide, BOOL contrast, CGFloat scale) {
+    if (edges.sublayers.count != RimCount) {
+        for (int i = 0; i < RimCount; i++) {
+            CAGradientLayer *ring = [CAGradientLayer layer];
+            CALayer *mask = [CALayer layer];
+            mask.borderColor = UIColor.whiteColor.CGColor;
+            ring.mask = mask;
+            [edges addSublayer:ring];
         }
-        if (gRim > 0.001 && gSpecStyle == 1) {
-            // iOS 27, after the dock close-up: a crisp hairline along the top and bottom edge, white-hot in all
-            // four corners, cool on top and warm below, with a soft bevel behind it and a thin dark line inside.
-            // "Specular length" decides how far along the edges it carries: at the bottom of the slider only the
-            // corners are lit, at the top the line runs all the way round
-            CGFloat m = MIN(1.0, rimE * 1.5);
-            CGFloat L = pow(MAX(0.0, MIN(1.0, gSpecLen)), 1.4);
-            CGFloat edge = (0.04 + 0.96 * L) * (wide ? 0.6 : 1.0);   // how much of the hairline is left along the straight run
-            const CGFloat bw[3] = { 1.6, 3.2, 5.0 };
-            const CGFloat ba[3] = { 0.16, 0.10, 0.06 };
-            CGFloat sideFade = MAX(2.0, MIN(radius * 1.2, size.height / 2.0 - 1.0));
-            for (int i = 0; i < 3; i++)
-                StrokeEnds(c, size, radius, rimInset, bw[i], RimUI(ba[i] * m * edge), RimUI(ba[i] * m * 0.2 * edge),
-                           RimUI(ba[i] * m * 0.2 * edge), RimUI(ba[i] * m * edge), NO, sideFade);
-            StrokeEnds(c, size, radius, rimInset + gRimWidth + 0.3, 0.8, [UIColor colorWithWhite:0.0 alpha:MIN(0.30, 0.28 * m * edge)],
-                       [UIColor colorWithWhite:0.0 alpha:0.0], [UIColor colorWithWhite:0.0 alpha:0.0],
-                       [UIColor colorWithWhite:0.0 alpha:MIN(0.26, 0.24 * m * edge)], NO, sideFade);
-            StrokeEnds(c, size, radius, rimInset, gRimWidth * 1.15, RimUID(0.92 * m * pk * edge, -1), RimUI(0.10 * m * pk * edge),
-                       RimUI(0.10 * m * pk * edge), RimUID(0.88 * m * pk * edge, 1), NO, sideFade);
-            // the corners: hot glints that always reach specFade along the edges
-            StrokeDiag(c, size, radius, rimInset, gRimWidth * 1.3, RimUI(0.90 * m * pk), RimUI(0.0), RimUI(0.0),
-                       RimUI(0.80 * m * pk), specFade);
-            CGContextSaveGState(c);
-            CGContextTranslateCTM(c, size.width, 0.0);
-            CGContextScaleCTM(c, -1.0, 1.0);
-            StrokeDiag(c, size, radius, rimInset, gRimWidth * 1.3, RimUI(0.70 * m * pk), RimUI(0.0), RimUI(0.0),
-                       RimUI(0.60 * m * pk), specFade);
-            CGContextRestoreGState(c);
-            if (gDisp > 0.01) {
-                CGFloat da = MIN(0.45, 0.45 * gDisp * (0.5 + rimE));
-                CGFloat dw = MIN(4.0, MAX(1.6, radius * 0.08)) * (0.6 + 0.8 * gDisp);
-                UIColor *warm = [UIColor colorWithRed:1.00 green:0.62 blue:0.52 alpha:da];
-                UIColor *cool = [UIColor colorWithRed:0.45 green:0.72 blue:1.00 alpha:da];
-                StrokeDiag(c, size, radius, rimInset + gRimWidth * 0.9, dw, cool, [cool colorWithAlphaComponent:0],
-                           [warm colorWithAlphaComponent:0], warm, specFade);
-            }
-        } else if (gRim > 0.001) {
-            // iOS 26: the light comes from the top left, so the top-left and the bottom-right corner shine and
-            // the highlight dies away along the sides, as far as "Specular length" says; a soft bloom behind
-            // the hot corners and a dark companion line just inside the highlight give it its edge
-            CGFloat hi = 0.95 * pk * rimE, lo = 0.20 * pk * rimE;
-            StrokeDiag(c, size, radius, rimInset + gRimWidth * 0.6, 2.8, RimUI(0.26 * pk * rimE), RimUI(0.0), RimUI(0.0), RimUI(0.18 * pk * rimE), specFade);
-            StrokeDiag(c, size, radius, rimInset + gRimWidth + 0.3, 0.8, [UIColor colorWithWhite:0.0 alpha:MIN(0.32, 0.30 * rimE)],
-                       [UIColor colorWithWhite:0.0 alpha:0.0], [UIColor colorWithWhite:0.0 alpha:0.0],
-                       [UIColor colorWithWhite:0.0 alpha:MIN(0.24, 0.22 * rimE)], specFade * 0.85);
-            StrokeDiag(c, size, radius, rimInset, gRimWidth, RimUID(hi, -1), RimUI(lo), RimUI(lo), RimUID(hi * 0.8, 1), specFade);
-            // chromatic dispersion: a cool and a warm fringe on the inside of the highlight, as wide as the
-            // slider says; none at 0
-            if (gDisp > 0.01) {
-                CGFloat da = MIN(0.55, 0.55 * gDisp * (0.5 + rimE));
-                CGFloat dw = MIN(5.0, MAX(2.0, radius * 0.10)) * (0.6 + 0.8 * gDisp);
-                UIColor *warm = [UIColor colorWithRed:1.00 green:0.62 blue:0.52 alpha:da];
-                UIColor *cool = [UIColor colorWithRed:0.45 green:0.72 blue:1.00 alpha:da];
-                UIColor *w0 = [warm colorWithAlphaComponent:0], *c0 = [cool colorWithAlphaComponent:0];
-                StrokeEnds(c, size, radius, rimInset + gRimWidth * 0.8, dw, cool, c0, c0, warm, NO, specFade);
-                StrokeEnds(c, size, radius, rimInset + gRimWidth * 0.8, dw * 0.7,
-                           [UIColor colorWithRed:0.75 green:0.60 blue:1.00 alpha:da * 0.7], w0, w0,
-                           [UIColor colorWithRed:0.45 green:0.90 blue:0.75 alpha:da * 0.7], YES, radius);
-            }
-        }
-        if (wantOutline) {
-            CGFloat so = MIN(0.7, 1.5 * gEdgeDark * (contrast ? 1.4 : 1.0));   // sides
-            CGFloat tb = so * 0.2;                                              // top and bottom
-            StrokeEnds(c, size, radius, 0.0, olW,
-                       [UIColor colorWithWhite:0.0 alpha:so], [UIColor colorWithWhite:0.0 alpha:tb],
-                       [UIColor colorWithWhite:0.0 alpha:tb], [UIColor colorWithWhite:0.0 alpha:so], YES, radius);
-        }
-    }];
-    [gEdgeCache setObject:img forKey:key];
-    return img;
+    }
+    CAGradientLayer *inner = (CAGradientLayer *)edges.sublayers[RimInner];
+    CAGradientLayer *dark  = (CAGradientLayer *)edges.sublayers[RimDark];
+    CAGradientLayer *spec  = (CAGradientLayer *)edges.sublayers[RimSpec];
+    CAGradientLayer *glow  = (CAGradientLayer *)edges.sublayers[RimGlow];
+
+    CGFloat k = MIN(1.0, gRim * gRimMul) * (contrast ? 1.35 : 1.0) * (wide ? 0.65 : 1.0);
+    BOOL diagonal = gSpecStyle == 0;   // iOS 26: lit from the top left
+
+    static const CGFloat innerA[] = { 1.0, 0.15, 0.15, 1.0 };
+    inner.locations = @[@0.0, @0.3, @0.7, @1.0];
+    inner.colors = RimColors(innerA, 4, 0.05 * gInner / 0.15 * (contrast ? 1.35 : 1.0), gRimColor);
+    inner.hidden = gInner <= 0.02;
+
+    static const CGFloat darkA[] = { 0.24, 0.36, 0.48, 0.48, 0.36, 0.28 };
+    dark.locations = @[@0.0, @0.15, @0.30, @0.70, @0.85, @1.0];
+    dark.colors = RimColors(darkA, 6, 0.75 * gEdgeDark / 0.30 * (contrast ? 1.4 : 1.0), UIColor.blackColor);
+    dark.hidden = gEdgeDark <= 0.001;
+
+    static const CGFloat lobes[] = { 0.48, 0.30, 0.16, 0.07, 0.01, 0.01, 0.07, 0.16, 0.30, 0.48 };
+    spec.startPoint = diagonal ? CGPointMake(0.0, 0.0) : CGPointMake(0.5, 0.0);
+    spec.endPoint   = diagonal ? CGPointMake(1.0, 1.0) : CGPointMake(0.5, 1.0);
+    spec.colors = RimColors(lobes, 10, 1.72 * k, gRimColor);
+    spec.hidden = gRim <= 0.001;
+
+    static const CGFloat ramp[] = { 0.0, 0.0, 0.37, 0.70, 0.92, 1.0, 0.92, 0.70, 0.37, 0.0, 0.0 };
+    glow.startPoint = CGPointMake(0.0, 0.5);
+    glow.endPoint = CGPointMake(1.0, 0.5);
+    glow.locations = @[@0.0, @0.05, @0.18, @0.31, @0.41, @0.50, @0.59, @0.69, @0.82, @0.95, @1.0];
+    glow.colors = RimColors(ramp, 11, 0.6 * k, gRimColor);
+    glow.hidden = gRim <= 0.001 || diagonal;
+
+    edges.shouldRasterize = YES;   // four masked rings: flatten them once
+    edges.rasterizationScale = scale;
 }
 
 // Liquid-glass decoration, modelled on the iOS 26 reference and the iOS 27 refinements
@@ -886,8 +785,6 @@ static void ApplyDecor(UIView *v, CGRect b, CGFloat radius) {
     BOOL contrast = IncreaseContrastOn();
     if (contrast) wantEdges = YES;
 
-    CGFloat specRun = radius * (0.12 + 1.88 * gSpecLen);   // the highlight needs room in the corner pieces to run down the side
-    CGFloat cap = MAX(1.0, MIN(ceil(MAX(radius, specRun)) + 2.0, floor(shortSide / 2.0)));
     CGFloat scale = v.window.screen.scale > 0 ? v.window.screen.scale : UIScreen.mainScreen.scale;
 
     CALayer *edges = objc_getAssociatedObject(v, kEdgesKey);
@@ -895,7 +792,6 @@ static void ApplyDecor(UIView *v, CGRect b, CGFloat radius) {
         edges = [CALayer layer];
         edges.name = @"IOS26CCEdges";
         edges.zPosition = 1000;
-        edges.magnificationFilter = kCAFilterNearest;
         objc_setAssociatedObject(v, kEdgesKey, edges, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (edges && edges.hidden == wantEdges) edges.hidden = !wantEdges;
@@ -918,20 +814,14 @@ static void ApplyDecor(UIView *v, CGRect b, CGFloat radius) {
     }
 
     // style: only when a setting, the appearance or the corner shape changed
-    NSString *sig = [NSString stringWithFormat:@"%lu|%d|%d|%.0f|%.1f|%d|%d|%d",
-                     (unsigned long)gGeneration, dark, circle, cap, radius, contrast,
+    NSString *sig = [NSString stringWithFormat:@"%lu|%d|%d|%.1f|%d|%d|%d",
+                     (unsigned long)gGeneration, dark, circle, radius, contrast,
                      b.size.width > b.size.height * 1.5 || b.size.height > b.size.width * 1.5, lowPower];
     if (![objc_getAssociatedObject(v, kSigKey) isEqualToString:sig]) {
         objc_setAssociatedObject(v, kSigKey, sig, OBJC_ASSOCIATION_COPY_NONATOMIC);
 
-        if (wantEdges) {
-            BOOL wideTile = b.size.width > b.size.height * 1.5 || b.size.height > b.size.width * 1.5;
-            UIImage *img = EdgeImage(cap, MIN(radius, cap), dark, scale, wideTile);
-            edges.contents = (__bridge id)img.CGImage;
-            edges.contentsScale = scale;
-            CGFloat S = 2.0 * cap + 2.0;
-            edges.contentsCenter = CGRectMake(cap / S, cap / S, 2.0 / S, 2.0 / S);
-        }
+        if (wantEdges)
+            StyleRim(edges, b.size.width > b.size.height * 1.5 || b.size.height > b.size.width * 1.5, contrast, scale);
 
         if (wantShade) {
             shade.startPoint = CGPointMake(0.5, 0.0);
@@ -979,6 +869,7 @@ static void ApplyDecor(UIView *v, CGRect b, CGFloat radius) {
         }
     }
 
+    if (wantEdges) LayoutRim(edges, v.layer, b.size, radius, scale);
     [CATransaction commit];
 }
 
@@ -1485,7 +1376,7 @@ static void SyncGlassIn(UIView *root, BOOL want, CGFloat radius, BOOL dark, int 
             NSUInteger si = [sib indexOfObject:s], gi = [sib indexOfObject:g];
             if (g.superview != root || gi == NSNotFound || gi != si + 1) [root insertSubview:g aboveSubview:s];
             if (!CGRectEqualToRect(g.frame, s.frame)) g.frame = s.frame;
-            g.layer.cornerCurve = (gContinuous ? kCACornerCurveContinuous : kCACornerCurveCircular);
+            g.layer.cornerCurve = GlassCurve(s.bounds.size, radius);
             g.layer.cornerRadius = radius;
             g.layer.masksToBounds = YES;
             g.glassRadius = radius;
@@ -1739,7 +1630,7 @@ static void SyncOwnGlass(UIView *v, CGFloat radius, BOOL dark, BOOL want, BOOL s
     if (slider) ClearSliderTrack(v, YES);
     if (g.superview != v || [v.subviews indexOfObject:g] != 0) [v insertSubview:g atIndex:0];
     if (!CGRectEqualToRect(g.frame, v.bounds)) g.frame = v.bounds;
-    g.layer.cornerCurve = (gContinuous ? kCACornerCurveContinuous : kCACornerCurveCircular);
+    g.layer.cornerCurve = GlassCurve(v.bounds.size, radius);
     g.layer.cornerRadius = radius;
     g.layer.masksToBounds = YES;
     g.glassRadius = radius;
@@ -2546,7 +2437,7 @@ static void ApplyStyle(UIView *v, CCKind kind) {
     objc_setAssociatedObject(v, kStyledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(v, kKindKey, @(kind), OBJC_ASSOCIATION_RETAIN_NONATOMIC);   // for the late restyle
 
-    layer.cornerCurve   = gContinuous ? kCACornerCurveContinuous : kCACornerCurveCircular;
+    layer.cornerCurve   = GlassCurve(b.size, r);
     layer.cornerRadius  = r;
     if ((kind == CCKindModule || kind == CCKindContainer || kind == CCKindModuleFill) &&
         b.size.width >= 100.0 && b.size.width < 200.0 && fabs(b.size.width - b.size.height) < 12.0)
@@ -4012,7 +3903,7 @@ static void LayoutMenuContent(UIView *content) {
         for (UIView *s in mc.subviews) if ([s isKindOfClass:XCGlassView.class]) g = (XCGlassView *)s;
         if (g) {
             if (!CGRectEqualToRect(g.frame, mc.bounds)) g.frame = mc.bounds;   // follows the start rect
-            g.layer.cornerCurve = (gContinuous ? kCACornerCurveContinuous : kCACornerCurveCircular);
+            g.layer.cornerCurve = GlassCurve(mc.bounds.size, r);
             g.layer.cornerRadius = r;
             g.layer.masksToBounds = YES;
             g.glassRadius = r;

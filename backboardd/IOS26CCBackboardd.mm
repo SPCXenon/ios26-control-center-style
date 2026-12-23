@@ -1505,12 +1505,12 @@ static void lgReloadHostPrefs(void) {
         if (strcmp(kHostDefaults[i].prefPrefix, "ControlCenter") == 0) {
             NSNumber *cd = prefs[@"chromaDispersion"];
             if ([cd isKindOfClass:[NSNumber class]]) {
-                g_hostParams[i].dispersionStrength = fmaxf(0.0f, fminf(1.0f, cd.floatValue)) * 6.0f;
+                g_hostParams[i].dispersionStrength = fmaxf(0.0f, fminf(1.0f, cd.floatValue)) * 3.0f;
                 overrides++;
             } else {
                 // same default the tweak uses when the key is absent (0.35), so the refraction fringe and
                 // the rim agree before the slider has ever been touched
-                g_hostParams[i].dispersionStrength = 0.35f * 6.0f;
+                g_hostParams[i].dispersionStrength = 0.35f * 3.0f;
             }
         }
         NSNumber *dispersionEnabled = prefs[[p stringByAppendingString:@".DispersionEnabled"]];
