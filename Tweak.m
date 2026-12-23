@@ -1380,7 +1380,8 @@ static BOOL gGlassObserverSet;
     BOOL follows = hostRadius > 0.5 &&
                    (_followedRadius < 0.5 || fabs(self.glassRadius - _followedRadius) < 0.5) &&
                    fabs(radius - self.glassRadius) > 0.5;
-    if (!resized && !follows) return;
+    // the filter carries the radius as a share of the size, so a resize alone makes it stale (cheap when unchanged)
+    if (!resized && !follows) { [self attachFilter]; return; }
 
     _syncingGeometry = YES;
     [CATransaction begin];
@@ -1398,7 +1399,7 @@ static BOOL gGlassObserverSet;
     }
     [CATransaction commit];
     _syncingGeometry = NO;
-    if (follows) [self attachFilter];
+    [self attachFilter];
 }
 
 @end
@@ -2537,7 +2538,9 @@ static void ApplyStyle(UIView *v, CCKind kind) {
 
     CGFloat r = TargetRadius(kind, b.size);
     if (kind != CCKindRound && kind != CCKindSlider) {
-        r = MIN(MIN(b.size.width, b.size.height) / 2.0, MAX(r, sys));
+        // not for 2 x 2 tiles: a stock 28.5 template inside a container at the user's radius is a double corner
+        BOOL big = b.size.width >= 100.0 && b.size.width < 200.0 && fabs(b.size.width - b.size.height) < 12.0;
+        r = MIN(MIN(b.size.width, b.size.height) / 2.0, big ? r : MAX(r, sys));
     }
     objc_setAssociatedObject(v, kLastRKey, @(r), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(v, kStyledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -3755,8 +3758,11 @@ static void LayoutMenuContent(UIView *content) {
     XCMenuCardView *mc = objc_getAssociatedObject(content, kMenuCardKey);
     if (!isCard) {
         // a tile: remember where it is (the card comes out of it), and give the tile back what the card took
-        if (win && W0 > 20.0 && H > 20.0 && W0 < 250.0)
-            objc_setAssociatedObject(content, kMenuSrcKey, [NSValue valueWithCGRect:[content convertRect:content.bounds toView:nil]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (win && W0 > 20.0 && H > 20.0 && W0 < 250.0) {
+            CGRect at = [content convertRect:content.bounds toView:nil];
+            if (fabs(at.origin.x) > 0.5 || fabs(at.origin.y) > 0.5)
+                objc_setAssociatedObject(content, kMenuSrcKey, [NSValue valueWithCGRect:at], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         objc_setAssociatedObject(content, kMenuClosingUntilKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (objc_getAssociatedObject(content, kMenuOpenKey)) CloseMenuCard(content);   // it goes back into its tile
         else if (mc && !mc.hidden && !objc_getAssociatedObject(mc, kMenuClosingKey)) mc.hidden = YES;
@@ -4097,7 +4103,14 @@ static void LayoutMenuContent(UIView *content) {
                     if (c && pn && objc_getAssociatedObject(c, kMenuOpenKey)) { RestorePageAlphas(pn); HideInnerGlass(pn, nil, YES, 0); }
                 });
             }
-            if (!CGRectIsNull(src))
+            // the model goes to the final rect now (the spring carries its own from and to): there may be no
+            // later layout pass, and the card would settle at tile size
+            if (!CGRectEqualToRect(start, cr)) {
+                mc.frame = cr;
+                if (g) { g.frame = mc.bounds; [g attachFilter]; }
+                ApplyDecor(mc, mc.bounds, r);
+            }
+            if (!CGRectEqualToRect(start, cr))   // no usable tile rect: no spring from the screen corner
                 AnimateMenuCardOpen(mc, content, CGRectMake(src.origin.x - pwX, src.origin.y - pwY, src.size.width, src.size.height), cr,
                                     MIN(src.size.height / 2.0, 32.0), r);
         }
