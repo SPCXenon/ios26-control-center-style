@@ -3275,6 +3275,8 @@ static void MenuShift(UIView *content, CGSize ws, CGFloat dy) {
 // The card is gone (the content is a tile again, or off screen): the tile gets back its glyph, its label and
 // whatever else the card hid, and the card's own glass goes.
 static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc);
+static NSMapTable<UIView *, NSValue *> *gPageShapes;   // transforms of the page views seen at the touch
+static void HoldPageStill(UIView *panel);
 
 // Control Center takes about this long to fly its own tile home after a close. Until then the card stands in for it.
 static const CFTimeInterval kMenuHandoff = 0.8;
@@ -3327,6 +3329,7 @@ static void CloseMenuCard(UIView *content) {
         // the card goes back into its tile first; the stock card (the page-sized flash of the expanded module) and the
         // tile's glyph stay out of sight until it has arrived
         AnimateMenuCardClose(content, mc);
+        HoldPageStill(content.superview);
         objc_setAssociatedObject(content, kMenuClosingUntilKey, @(CACurrentMediaTime() + kMenuHandoff + 0.1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         CABasicAnimation *o = [CABasicAnimation animationWithKeyPath:@"opacity"];
         o.fromValue = @1.0; o.toValue = @0.0; o.duration = 0.1;
@@ -3381,7 +3384,8 @@ static void CheckMenuRows(UIView *content) {
             if (!sc && [a isKindOfClass:UIScrollView.class]) sc = (UIScrollView *)a;
             if (![NSStringFromClass(a.class) isEqualToString:@"CCUIMenuModuleItemView"]) { [q addObject:a]; continue; }
             BOOL has = MenuRowHasText(a);
-            [sig appendString:has ? @"1" : @"0"];
+            // where each row ended up too: the card measures again once the stack has moved them
+            [sig appendFormat:@"%d:%.0f:%.0f;", has, a.frame.origin.y, a.frame.size.height];
             [log appendFormat:@" [%d %d %@]", has, a.hidden, NSStringFromCGRect(a.frame)];
         }
     }
@@ -3392,6 +3396,47 @@ static void CheckMenuRows(UIView *content) {
     if (told++ < 16)
         MenuLog([NSString stringWithFormat:@"rows %@ scroll=%@ content=%@ enabled=%d:%@\n", sig, NSStringFromCGRect(sc.frame),
                  NSStringFromCGSize(sc.contentSize), sc.scrollEnabled, log]);
+}
+
+// The stock expansion animates the page away (fade, shrink) and animates it back on close. Undoing that after
+// the fact replayed it in front of the user, so while the card opens and closes the page is held still each
+// frame: its animations are removed before they can be seen.
+@interface XCPageHold : NSObject
+@property (nonatomic, weak) UIView *panel;
+@property (nonatomic) CFTimeInterval until;
+@property (nonatomic, strong) CADisplayLink *link;
+- (void)tick;
+@end
+
+@implementation XCPageHold
+- (void)tick {
+    UIView *panel = self.panel;
+    if (!panel || CACurrentMediaTime() > self.until) { [self.link invalidate]; self.link = nil; return; }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (UIView *v in gPageShapes.keyEnumerator.allObjects) {
+        if (!v.window || [v isKindOfClass:XCGlassView.class] || [v isKindOfClass:XCMenuCardView.class]) continue;
+        if ([v isDescendantOfView:panel] || [panel isDescendantOfView:v]) continue;
+        for (NSString *k in v.layer.animationKeys) if (![k hasPrefix:@"xc."]) [v.layer removeAnimationForKey:k];
+        CATransform3D was = [gPageShapes objectForKey:v].CATransform3DValue;
+        if (!CATransform3DEqualToTransform(v.layer.transform, was)) v.layer.transform = was;
+    }
+    RestorePageAlphas(panel);
+    [CATransaction commit];
+}
+@end
+
+static void HoldPageStill(UIView *panel) {
+    static XCPageHold *hold;
+    if (!panel || !gPageShapes.count) return;
+    if (!hold) hold = [XCPageHold new];
+    hold.panel = panel;
+    hold.until = CACurrentMediaTime() + 1.0;
+    if (!hold.link) {
+        hold.link = [CADisplayLink displayLinkWithTarget:hold selector:@selector(tick)];
+        [hold.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    }
+    [hold tick];
 }
 
 // The stock close does not always lay the content out again: watch for it going away.
@@ -3422,7 +3467,10 @@ static void SnapshotPageAlphas(UIView *root, int depth, int *budget) {
         CGRect on = [s convertRect:s.bounds toView:nil];
         if (on.size.width > 0.5 && !CGRectIntersectsRect(on, UIScreen.mainScreen.bounds)) continue;
         if ((*budget)-- <= 0) return;
-        if (s.alpha >= 0.99 && s.layer.opacity >= 0.99) [gPageAlphas setObject:@(s.alpha) forKey:s];
+        if (s.alpha >= 0.99 && s.layer.opacity >= 0.99) {
+            [gPageAlphas setObject:@(s.alpha) forKey:s];
+            [gPageShapes setObject:[NSValue valueWithCATransform3D:s.layer.transform] forKey:s];
+        }
         SnapshotPageAlphas(s, depth + 1, budget);
     }
 }
@@ -3791,43 +3839,19 @@ static void AdoptMenuScroll(UIScrollView *sc) {
     objc_setAssociatedObject(sc, kAdopted, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-// The stock rows insist on their own height (69 pt), and a stack held to the card's row heights squeezes the
-// first rows to make room, some to nothing: the networks that "were missing". So after the stack's own layout
-// the rows are placed one under the other at the card's heights.
-static Class MenuStackOwnClass(id self) {
-    Class c = object_getClass(self);
-    while (c && strncmp(class_getName(c), "XCMenuStack_", 12) != 0) c = class_getSuperclass(c);
-    return c;
-}
-static void xcst_layout(UIStackView *self, SEL _cmd) {
-    Class sup = class_getSuperclass(MenuStackOwnClass(self));
-    ((void (*)(id, SEL))class_getMethodImplementation(sup, _cmd))(self, _cmd);
-    CGFloat y = 0.0;
-    for (UIView *r in self.arrangedSubviews) {
-        if (r.hidden || ![NSStringFromClass(r.class) isEqualToString:@"CCUIMenuModuleItemView"]) continue;
-        CGRect f = CGRectMake(0.0, y, self.bounds.size.width, MenuRowHeight(r));
-        if (!CGRectEqualToRect(r.frame, f)) r.frame = f;
-        y = CGRectGetMaxY(f);
-    }
-}
-static BOOL xcst_inside(UIStackView *self, SEL _cmd, CGPoint p, UIEvent *e) {
-    for (UIView *r in self.subviews) if (!r.hidden && CGRectContainsPoint(r.frame, p)) return YES;
-    return CGRectContainsPoint(self.bounds, p);
-}
-
-static void AdoptMenuStack(UIStackView *st) {
-    if (object_getClass(st) != [st class]) return;   // already ours, or observed
-    NSString *name = [@"XCMenuStack_" stringByAppendingString:NSStringFromClass([st class])];
-    Class c = NSClassFromString(name);
+// The stock rows ask for their own height (69 pt), and a stack held to the card's row heights squeezes the
+// first rows to make room, some to nothing: the networks that "were missing". A height constraint on each row
+// settles it inside Auto Layout; nothing is placed by hand.
+static void PinRowHeight(UIView *row, CGFloat h) {
+    static const void *kPin = &kPin;
+    NSLayoutConstraint *c = objc_getAssociatedObject(row, kPin);
     if (!c) {
-        c = objc_allocateClassPair([st class], name.UTF8String, 0);
-        if (!c) return;
-        class_addMethod(c, @selector(layoutSubviews), (IMP)xcst_layout, "v@:");
-        class_addMethod(c, @selector(pointInside:withEvent:), (IMP)xcst_inside, "B@:{CGPoint=dd}@");
-        objc_registerClassPair(c);
+        c = [row.heightAnchor constraintEqualToConstant:h];
+        c.priority = 999;
+        objc_setAssociatedObject(row, kPin, c, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    object_setClass(st, c);
-    [st setNeedsLayout];
+    if (fabs(c.constant - h) > 0.5) c.constant = h;
+    if (!c.active) c.active = YES;
 }
 
 // Top of the first row and bottom of the last one, in the scroll view's content.
@@ -4017,7 +4041,8 @@ static void LayoutMenuContent(UIView *content) {
             CGRect f = r.frame;
             CGFloat rowH = MenuRowHeight(r);
             f.size.height = rowH;
-            if (!CGRectEqualToRect(r.frame, f)) r.frame = f;
+            if ([r.superview isKindOfClass:UIStackView.class]) PinRowHeight(r, rowH);
+            else if (!CGRectEqualToRect(r.frame, f)) r.frame = f;
             for (UIView *s in r.subviews) {   // keep the two labels where the reference puts them
                 if (![s isKindOfClass:UILabel.class] && [s.subviews count] == 0) continue;
                 if (s.frame.origin.y > rowH) { CGRect lf = s.frame; lf.origin.y = 15.0; s.frame = lf; }
@@ -4030,9 +4055,6 @@ static void LayoutMenuContent(UIView *content) {
             if (h > 0.0 && fabs(st.frame.size.height - h) > 0.5) {
                 CGRect f = st.frame; f.size.height = h; st.frame = f;
             }
-            AdoptMenuStack((UIStackView *)st);
-            [st setNeedsLayout];
-            [st layoutIfNeeded];   // the extent below is read from the rows as they are now placed
         }
         if (fabs(sc.contentSize.width - W) > 0.5) sc.contentSize = CGSizeMake(W, sc.contentSize.height);
         AdoptMenuScroll(sc);
@@ -4226,6 +4248,7 @@ static void LayoutMenuContent(UIView *content) {
         if (!objc_getAssociatedObject(content, kMenuOpenKey)) {
             objc_setAssociatedObject(content, kMenuOpenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             WatchMenuCard(content);
+            HoldPageStill(panel);
             __weak UIView *wc = content, *wp = panel;
             for (NSNumber *d in @[@0.0, @0.06, @0.2, @0.45, @0.9, @1.5]) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -4267,7 +4290,9 @@ static void MenuNoteTouch(UIWindow *w, UIEvent *e) {
                        fabs(tile.superview.bounds.size.height - s.bounds.size.height) < 2.0) tile = tile.superview;
                 objc_setAssociatedObject(s, kMenuSnapKey, [tile snapshotViewAfterScreenUpdates:NO], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 if (!gPageAlphas) gPageAlphas = [NSMapTable weakToStrongObjectsMapTable];
+                if (!gPageShapes) gPageShapes = [NSMapTable weakToStrongObjectsMapTable];
                 [gPageAlphas removeAllObjects];
+                [gPageShapes removeAllObjects];
                 int budget = 6000;
                 SnapshotPageAlphas(w, 0, &budget);
                 return;
@@ -4277,7 +4302,9 @@ static void MenuNoteTouch(UIWindow *w, UIEvent *e) {
         // fades the other tiles, whatever was touched
         if (!MenuCardActiveIn(w)) {
             if (!gPageAlphas) gPageAlphas = [NSMapTable weakToStrongObjectsMapTable];
+            if (!gPageShapes) gPageShapes = [NSMapTable weakToStrongObjectsMapTable];
             [gPageAlphas removeAllObjects];
+            [gPageShapes removeAllObjects];
             int budget = 6000;
             SnapshotPageAlphas(w, 0, &budget);
         }
@@ -4520,7 +4547,7 @@ static void StyleMenuItem(UIView *item, BOOL entering) {
     for (UIView *sp in seps) sp.hidden = YES;
     if (content && !footer) {   // a row that gets its name later changes the height of the card
         NSNumber *prev = objc_getAssociatedObject(item, kRowTextKey);
-        CGFloat has = MenuRowHasText(item) ? MenuRowHeight(item) * 10000.0 + CGRectGetMaxY(item.frame) : 0.0;
+        CGFloat has = MenuRowHasText(item) ? MenuRowHeight(item) : 0.0;
         if (!prev || prev.doubleValue != has) {
             objc_setAssociatedObject(item, kRowTextKey, @(has), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             [content setNeedsLayout];
