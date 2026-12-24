@@ -638,8 +638,8 @@ static BOOL IsDarkUI(UIView *v) {
 // Every ring of the edge is a gradient masked by a plain layer border that carries the tile's own corner
 // radius and curve, so the rim can never trace a different corner than the tile. Measured on full-size iOS 27
 // screenshots, on a black and on a grey page:
-//  - a 0.7 pt highlight that ADDS about 0.35 of white at the very top and bottom (so it reads near white on a
-//    light tile and soft on a dark one), with a faint 2 pt glow inside it,
+//  - a 0.7 pt highlight at the very top and bottom, about +85 of 255 over the tile, with a faint 2 pt glow
+//    inside it (drawn with normal blending: plusL had no effect on the phone),
 //  - it falls off round the corner as about sin^3.5 of the angle, and the straight sides have none,
 //  - the sides have a thin dark edge instead, falling off the same way towards the top and bottom.
 // The masked-border technique follows dylv's Liquid (Gl)ass (CC BY-NC 4.0), written anew here.
@@ -702,11 +702,10 @@ static void StyleRim(CALayer *edges, BOOL contrast) {
     for (CAGradientLayer *light in @[ inner, spec ]) {
         light.startPoint = top;
         light.endPoint = bottom;
-        light.compositingFilter = @"plusL";   // adds light: near white on a light tile, soft on a dark one
     }
-    spec.colors = RimColors(0.36 * k, 0.33 * k, gRimColor);
+    spec.colors = RimColors(0.75 * k, 0.65 * k, gRimColor);
     spec.hidden = gRim <= 0.001;
-    CGFloat glow = 0.06 * k + 0.05 * gInner / 0.15;
+    CGFloat glow = 0.11 * k + 0.05 * gInner / 0.15;
     inner.colors = RimColors(glow, glow, gRimColor);
     inner.hidden = glow <= 0.001;
 
