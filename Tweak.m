@@ -157,7 +157,7 @@ static void LoadPrefs(void) {
     gRimWidth      = (CGFloat)PrefDouble(@"rimWidth", 0.7, 0.3, 2.5);
     gSpecLen       = (CGFloat)PrefDouble(@"specularLength", 0.2, 0.0, 1.0);
     gSpecStyle     = (NSInteger)PrefDouble(@"specularStyle", 1, 0, 1);
-    gSheen         = (CGFloat)PrefDouble(@"sheen", 0.035, 0.0, 0.2);
+    gSheen         = (CGFloat)PrefDouble(@"sheen", 0.0, 0.0, 0.2);
     gTint          = (CGFloat)PrefDouble(@"fillTint", 0.0, 0.0, 0.3);
     gInner         = (CGFloat)PrefDouble(@"innerRim", 0.0, 0.0, 1.0);
     gHot           = (CGFloat)PrefDouble(@"glow", 0.0, 0.0, 0.3);
@@ -166,7 +166,7 @@ static void LoadPrefs(void) {
     gEffTint       = MIN(0.5, 0.02 + 0.12 * gGlass + gTint);
     gRimMul        = 1.3 - 0.5 * gGlass;
     gReflect       = (CGFloat)PrefDouble(@"reflect", 0.6, 0.0, 1.0);
-    gEdgeDark      = (CGFloat)PrefDouble(@"edgeDark", 0.0, 0.0, 1.0);
+    gEdgeDark      = (CGFloat)PrefDouble(@"edgeDark", 0.30, 0.0, 1.0);
     gBgBlur        = (CGFloat)PrefDouble(@"bgBlur", 1.0, 0.0, 1.0);
     gBgDim         = (CGFloat)PrefDouble(@"bgDim", 0.65, 0.0, 0.9);
     // one chromatic dispersion control: the colour fringe on the rim here, the fringing at the refracting
@@ -636,45 +636,51 @@ static BOOL IsDarkUI(UIView *v) {
 
 // --- Rim ----------------------------------------------------------------------
 // Every ring of the edge is a gradient masked by a plain layer border that carries the tile's own corner
-// radius and curve, so the rim can never trace a different corner than the tile. The recipe (specular lobes
-// along the top and bottom, a thin dark edge) follows dylv's Liquid (Gl)ass
-// (CC BY-NC 4.0), written anew here.
+// radius and curve, so the rim can never trace a different corner than the tile. Measured on full-size iOS 27
+// screenshots, on a black and on a grey page:
+//  - a 0.7 pt highlight that ADDS about 0.35 of white at the very top and bottom (so it reads near white on a
+//    light tile and soft on a dark one), with a faint 2 pt glow inside it,
+//  - it falls off round the corner as about sin^3.5 of the angle, and the straight sides have none,
+//  - the sides have a thin dark edge instead, falling off the same way towards the top and bottom.
+// The masked-border technique follows dylv's Liquid (Gl)ass (CC BY-NC 4.0), written anew here.
 enum { RimInner, RimDark, RimSpec, RimCount };
 
-static void LayoutRim(CALayer *edges, CALayer *host, CGSize size, CGFloat radius, CGFloat scale) {
+// Gradient stops for a falloff that follows the corner: full at the ends, 0.6 at 60 degrees, 0.1 at 30,
+// nothing from where the straight run starts. `f` is the corner's share of the gradient's length.
+static NSArray *RimStops(CGFloat f) {
+    f = MAX(0.02, MIN(0.499, f));
+    return @[@0.0, @(f * 0.134), @(f * 0.5), @(f), @(1.0 - f), @(1.0 - f * 0.5), @(1.0 - f * 0.134), @1.0];
+}
+
+static NSArray *RimColors(CGFloat first, CGFloat last, UIColor *color) {
+    static const CGFloat fall[] = { 1.0, 0.6, 0.1, 0.0, 0.0, 0.1, 0.6, 1.0 };
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:8];
+    for (int i = 0; i < 8; i++)
+        [out addObject:(id)[color colorWithAlphaComponent:MAX(0.0, MIN(1.0, fall[i] * (i < 4 ? first : last)))].CGColor];
+    return out;
+}
+
+static void LayoutRim(CALayer *edges, CALayer *host, CGSize size, CGFloat radius) {
     CGFloat shortSide = MIN(size.width, size.height);
     if (edges.sublayers.count != RimCount || shortSide <= 0) return;
     radius = MIN(radius, shortSide / 2.0);
     CALayerCornerCurve curve = radius >= shortSide / 2.0 - 1.5 ? kCACornerCurveCircular : host.cornerCurve;
-    BOOL wide = size.width > size.height * 1.5 || size.height > size.width * 1.5;
+    // "Specular length": at its default the highlight ends exactly where the corner does
+    CGFloat run = radius * (0.5 + 2.5 * gSpecLen);
     for (int i = 0; i < RimCount; i++) {
         CAGradientLayer *ring = (CAGradientLayer *)edges.sublayers[i];
-        CGFloat inset = i == RimSpec ? 0.5 / scale : 0.0;
-        CGRect r = CGRectInset(CGRectMake(0, 0, size.width, size.height), inset, inset);
-        ring.frame = r;
+        ring.frame = CGRectMake(0, 0, size.width, size.height);
         CALayer *mask = ring.mask;
-        mask.frame = CGRectMake(0, 0, r.size.width, r.size.height);
-        mask.cornerRadius = MAX(0.0, radius - inset);
+        mask.frame = ring.bounds;
+        mask.cornerRadius = radius;
         mask.cornerCurve = curve;
         mask.maskedCorners = host.maskedCorners;
-        mask.borderWidth = i == RimInner ? 4.0 : i == RimDark ? 0.6 : gRimWidth;
+        mask.borderWidth = i == RimInner ? 2.0 : i == RimDark ? 0.5 : gRimWidth;
+        ring.locations = RimStops(i == RimDark ? radius / size.width : run / size.height);
     }
-    // "Specular length": how far the highlight runs down the sides, shorter on long tiles
-    CGFloat run = radius * (0.12 + 1.88 * gSpecLen);
-    if (wide) run = MIN(run, 24.0);
-    CGFloat f = MAX(0.02, MIN(0.45, run / size.height));
-    ((CAGradientLayer *)edges.sublayers[RimSpec]).locations =
-        @[@0.0, @(f * 0.25), @(f * 0.5), @(f * 0.75), @(f), @(1.0 - f), @(1.0 - f * 0.75), @(1.0 - f * 0.5), @(1.0 - f * 0.25), @1.0];
 }
 
-static NSArray *RimColors(const CGFloat *alphas, int count, CGFloat k, UIColor *color) {
-    NSMutableArray *out = [NSMutableArray arrayWithCapacity:count];
-    for (int i = 0; i < count; i++)
-        [out addObject:(id)[color colorWithAlphaComponent:MAX(0.0, MIN(1.0, alphas[i] * k))].CGColor];
-    return out;
-}
-
-static void StyleRim(CALayer *edges, BOOL wide, BOOL contrast, CGFloat scale) {
+static void StyleRim(CALayer *edges, BOOL contrast) {
     if (edges.sublayers.count != RimCount) {
         for (int i = 0; i < RimCount; i++) {
             CAGradientLayer *ring = [CAGradientLayer layer];
@@ -688,28 +694,27 @@ static void StyleRim(CALayer *edges, BOOL wide, BOOL contrast, CGFloat scale) {
     CAGradientLayer *dark  = (CAGradientLayer *)edges.sublayers[RimDark];
     CAGradientLayer *spec  = (CAGradientLayer *)edges.sublayers[RimSpec];
 
-    CGFloat k = gRim / 0.45 * (contrast ? 1.35 : 1.0) * (wide ? 0.85 : 1.0);   // 1 = the reference
-    BOOL diagonal = gSpecStyle == 0;   // iOS 26: lit from the top left
+    CGFloat k = gRim / 0.45 * (contrast ? 1.35 : 1.0);   // 1 = the reference
+    BOOL diagonal = gSpecStyle == 0;                     // iOS 26: lit from the top left
 
-    static const CGFloat innerA[] = { 1.0, 0.15, 0.15, 1.0 };
-    inner.locations = @[@0.0, @0.3, @0.7, @1.0];
-    inner.colors = RimColors(innerA, 4, 0.05 * gInner / 0.15 * (contrast ? 1.35 : 1.0), gRimColor);
-    inner.hidden = gInner <= 0.02;
-
-    static const CGFloat darkA[] = { 0.24, 0.36, 0.48, 0.48, 0.36, 0.28 };
-    dark.locations = @[@0.0, @0.15, @0.30, @0.70, @0.85, @1.0];
-    dark.colors = RimColors(darkA, 6, 0.75 * gEdgeDark / 0.30 * (contrast ? 1.4 : 1.0), UIColor.blackColor);
-    dark.hidden = gEdgeDark <= 0.001;
-
-    // top fainter than bottom, nothing down the sides (measured on the iOS 27 frames)
-    static const CGFloat lobes[] = { 0.28, 0.17, 0.09, 0.03, 0.0, 0.0, 0.05, 0.14, 0.28, 0.45 };
-    spec.startPoint = diagonal ? CGPointMake(0.0, 0.0) : CGPointMake(0.5, 0.0);
-    spec.endPoint   = diagonal ? CGPointMake(1.0, 1.0) : CGPointMake(0.5, 1.0);
-    spec.colors = RimColors(lobes, 10, k, gRimColor);
+    CGPoint top = diagonal ? CGPointMake(0.0, 0.0) : CGPointMake(0.5, 0.0);
+    CGPoint bottom = diagonal ? CGPointMake(1.0, 1.0) : CGPointMake(0.5, 1.0);
+    for (CAGradientLayer *light in @[ inner, spec ]) {
+        light.startPoint = top;
+        light.endPoint = bottom;
+        light.compositingFilter = @"plusL";   // adds light: near white on a light tile, soft on a dark one
+    }
+    spec.colors = RimColors(0.36 * k, 0.33 * k, gRimColor);
     spec.hidden = gRim <= 0.001;
+    CGFloat glow = 0.06 * k + 0.05 * gInner / 0.15;
+    inner.colors = RimColors(glow, glow, gRimColor);
+    inner.hidden = glow <= 0.001;
 
-    edges.shouldRasterize = YES;   // the masked rings: flatten them once
-    edges.rasterizationScale = scale;
+    dark.startPoint = CGPointMake(0.0, 0.5);
+    dark.endPoint = CGPointMake(1.0, 0.5);
+    CGFloat side = 0.4 * gEdgeDark / 0.30 * (contrast ? 1.4 : 1.0);
+    dark.colors = RimColors(side, side, UIColor.blackColor);
+    dark.hidden = gEdgeDark <= 0.001;
 }
 
 // Liquid-glass decoration, modelled on the iOS 26 reference and the iOS 27 refinements
@@ -772,14 +777,12 @@ static void ApplyDecor(UIView *v, CGRect b, CGFloat radius) {
     BOOL wantSheen  = !lowPower && gSheen > 0.001 && gReflect > 0.001;
     BOOL wantHot    = !lowPower && gHot > 0.001 && gReflect > 0.001;
     BOOL wantStreak = !lowPower && gHot > 0.001 && gReflect > 0.001;
-    BOOL wantShade  = circle && !lowPower;
+    BOOL wantShade  = circle && !lowPower && gSheen > 0.001;
 
     // Increase Contrast: the rim, the sheen and the darkened edge are low-contrast by design, so on this
     // setting the same look is redrawn with its edges pushed up, which keeps the tile boundary visible.
     BOOL contrast = IncreaseContrastOn();
     if (contrast) wantEdges = YES;
-
-    CGFloat scale = v.window.screen.scale > 0 ? v.window.screen.scale : UIScreen.mainScreen.scale;
 
     CALayer *edges = objc_getAssociatedObject(v, kEdgesKey);
     if (wantEdges && !edges) {
@@ -815,7 +818,7 @@ static void ApplyDecor(UIView *v, CGRect b, CGFloat radius) {
         objc_setAssociatedObject(v, kSigKey, sig, OBJC_ASSOCIATION_COPY_NONATOMIC);
 
         if (wantEdges)
-            StyleRim(edges, b.size.width > b.size.height * 1.5 || b.size.height > b.size.width * 1.5, contrast, scale);
+            StyleRim(edges, contrast);
 
         if (wantShade) {
             shade.startPoint = CGPointMake(0.5, 0.0);
@@ -863,7 +866,7 @@ static void ApplyDecor(UIView *v, CGRect b, CGFloat radius) {
         }
     }
 
-    if (wantEdges) LayoutRim(edges, v.layer, b.size, radius, scale);
+    if (wantEdges) LayoutRim(edges, v.layer, b.size, radius);
     [CATransaction commit];
 }
 
