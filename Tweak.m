@@ -159,14 +159,14 @@ static void LoadPrefs(void) {
     gSpecStyle     = (NSInteger)PrefDouble(@"specularStyle", 1, 0, 1);
     gSheen         = (CGFloat)PrefDouble(@"sheen", 0.035, 0.0, 0.2);
     gTint          = (CGFloat)PrefDouble(@"fillTint", 0.0, 0.0, 0.3);
-    gInner         = (CGFloat)PrefDouble(@"innerRim", 0.15, 0.0, 1.0);
-    gHot           = (CGFloat)PrefDouble(@"glow", 0.05, 0.0, 0.3);
+    gInner         = (CGFloat)PrefDouble(@"innerRim", 0.0, 0.0, 1.0);
+    gHot           = (CGFloat)PrefDouble(@"glow", 0.0, 0.0, 0.3);
     gGlass         = (CGFloat)PrefDouble(@"glassTint", 0.55, 0.0, 1.0);
     gMatAlpha      = 0.28 + 0.58 * gGlass;
     gEffTint       = MIN(0.5, 0.02 + 0.12 * gGlass + gTint);
     gRimMul        = 1.3 - 0.5 * gGlass;
     gReflect       = (CGFloat)PrefDouble(@"reflect", 0.6, 0.0, 1.0);
-    gEdgeDark      = (CGFloat)PrefDouble(@"edgeDark", 0.30, 0.0, 1.0);
+    gEdgeDark      = (CGFloat)PrefDouble(@"edgeDark", 0.0, 0.0, 1.0);
     gBgBlur        = (CGFloat)PrefDouble(@"bgBlur", 1.0, 0.0, 1.0);
     gBgDim         = (CGFloat)PrefDouble(@"bgDim", 0.65, 0.0, 0.9);
     // one chromatic dispersion control: the colour fringe on the rim here, the fringing at the refracting
@@ -576,20 +576,20 @@ static BOOL KindEnabled(CCKind kind) {
     return YES;
 }
 
-static CGFloat gSmallRadius;   // radius of the small round buttons, learnt as they are styled
+// A 2 x 2 tile. The iOS 27 reference rounds it about 22 pt, and 5/32 of the side is exactly a corner step of
+// the glass shader, so the mask, the rim and the glass all trace one shape.
+static BOOL IsBigSquare(CGSize s) {
+    return s.width >= 100.0 && s.height >= 100.0 && s.width < 200.0 && fabs(s.width - s.height) < 12.0;
+}
+static CGFloat BigTileRadius(CGSize s) { return MIN(MIN(s.width, s.height) * 5.0 / 32.0, gMaxRadiusBig); }
 
 static CGFloat TargetRadius(CCKind kind, CGSize size) {
     CGFloat half = MIN(size.width, size.height) / 2.0;
     switch (kind) {
-        case CCKindRound:
-            if (half >= 27.0 && half <= 45.0) gSmallRadius = half;
-            return half;
+        case CCKindRound:  return half;
         case CCKindSlider: return gSliderCapsule ? half : MIN(half, gMaxRadius);
         default: {
-            // a 2 x 2 tile (about 142 x 142) rounds like the round buttons; its own setting can only lower that
-            BOOL big = size.width >= 100.0 && size.height >= 100.0 && size.width < 200.0 && fabs(size.width - size.height) < 12.0;
-            if (!big) return MIN(half, gMaxRadius);
-            return MIN(half, gSmallRadius > 0 ? MIN(gSmallRadius, gMaxRadiusBig) : gMaxRadiusBig);
+            return IsBigSquare(size) ? BigTileRadius(size) : MIN(half, gMaxRadius);
         }
     }
 }
@@ -637,9 +637,9 @@ static BOOL IsDarkUI(UIView *v) {
 // --- Rim ----------------------------------------------------------------------
 // Every ring of the edge is a gradient masked by a plain layer border that carries the tile's own corner
 // radius and curve, so the rim can never trace a different corner than the tile. The recipe (specular lobes
-// along the top and bottom, a glow in their middle, a thin dark edge) follows dylv's Liquid (Gl)ass
+// along the top and bottom, a thin dark edge) follows dylv's Liquid (Gl)ass
 // (CC BY-NC 4.0), written anew here.
-enum { RimInner, RimDark, RimSpec, RimGlow, RimCount };
+enum { RimInner, RimDark, RimSpec, RimCount };
 
 static void LayoutRim(CALayer *edges, CALayer *host, CGSize size, CGFloat radius, CGFloat scale) {
     CGFloat shortSide = MIN(size.width, size.height);
@@ -649,7 +649,7 @@ static void LayoutRim(CALayer *edges, CALayer *host, CGSize size, CGFloat radius
     BOOL wide = size.width > size.height * 1.5 || size.height > size.width * 1.5;
     for (int i = 0; i < RimCount; i++) {
         CAGradientLayer *ring = (CAGradientLayer *)edges.sublayers[i];
-        CGFloat inset = i == RimSpec || i == RimGlow ? 0.5 / scale : 0.0;
+        CGFloat inset = i == RimSpec ? 0.5 / scale : 0.0;
         CGRect r = CGRectInset(CGRectMake(0, 0, size.width, size.height), inset, inset);
         ring.frame = r;
         CALayer *mask = ring.mask;
@@ -657,7 +657,7 @@ static void LayoutRim(CALayer *edges, CALayer *host, CGSize size, CGFloat radius
         mask.cornerRadius = MAX(0.0, radius - inset);
         mask.cornerCurve = curve;
         mask.maskedCorners = host.maskedCorners;
-        mask.borderWidth = i == RimInner ? 4.0 : i == RimDark ? 0.6 : i == RimGlow ? 1.0 : gRimWidth;
+        mask.borderWidth = i == RimInner ? 4.0 : i == RimDark ? 0.6 : gRimWidth;
     }
     // "Specular length": how far the highlight runs down the sides, shorter on long tiles
     CGFloat run = radius * (0.12 + 1.88 * gSpecLen);
@@ -687,9 +687,8 @@ static void StyleRim(CALayer *edges, BOOL wide, BOOL contrast, CGFloat scale) {
     CAGradientLayer *inner = (CAGradientLayer *)edges.sublayers[RimInner];
     CAGradientLayer *dark  = (CAGradientLayer *)edges.sublayers[RimDark];
     CAGradientLayer *spec  = (CAGradientLayer *)edges.sublayers[RimSpec];
-    CAGradientLayer *glow  = (CAGradientLayer *)edges.sublayers[RimGlow];
 
-    CGFloat k = MIN(1.0, gRim * gRimMul) * (contrast ? 1.35 : 1.0) * (wide ? 0.65 : 1.0);
+    CGFloat k = gRim / 0.45 * (contrast ? 1.35 : 1.0) * (wide ? 0.85 : 1.0);   // 1 = the reference
     BOOL diagonal = gSpecStyle == 0;   // iOS 26: lit from the top left
 
     static const CGFloat innerA[] = { 1.0, 0.15, 0.15, 1.0 };
@@ -702,20 +701,14 @@ static void StyleRim(CALayer *edges, BOOL wide, BOOL contrast, CGFloat scale) {
     dark.colors = RimColors(darkA, 6, 0.75 * gEdgeDark / 0.30 * (contrast ? 1.4 : 1.0), UIColor.blackColor);
     dark.hidden = gEdgeDark <= 0.001;
 
-    static const CGFloat lobes[] = { 0.48, 0.30, 0.16, 0.07, 0.01, 0.01, 0.07, 0.16, 0.30, 0.48 };
+    // top fainter than bottom, nothing down the sides (measured on the iOS 27 frames)
+    static const CGFloat lobes[] = { 0.28, 0.17, 0.09, 0.03, 0.0, 0.0, 0.05, 0.14, 0.28, 0.45 };
     spec.startPoint = diagonal ? CGPointMake(0.0, 0.0) : CGPointMake(0.5, 0.0);
     spec.endPoint   = diagonal ? CGPointMake(1.0, 1.0) : CGPointMake(0.5, 1.0);
-    spec.colors = RimColors(lobes, 10, 1.72 * k, gRimColor);
+    spec.colors = RimColors(lobes, 10, k, gRimColor);
     spec.hidden = gRim <= 0.001;
 
-    static const CGFloat ramp[] = { 0.0, 0.0, 0.37, 0.70, 0.92, 1.0, 0.92, 0.70, 0.37, 0.0, 0.0 };
-    glow.startPoint = CGPointMake(0.0, 0.5);
-    glow.endPoint = CGPointMake(1.0, 0.5);
-    glow.locations = @[@0.0, @0.05, @0.18, @0.31, @0.41, @0.50, @0.59, @0.69, @0.82, @0.95, @1.0];
-    glow.colors = RimColors(ramp, 11, 0.6 * k, gRimColor);
-    glow.hidden = gRim <= 0.001 || diagonal;
-
-    edges.shouldRasterize = YES;   // four masked rings: flatten them once
+    edges.shouldRasterize = YES;   // the masked rings: flatten them once
     edges.rasterizationScale = scale;
 }
 
@@ -766,6 +759,7 @@ static BOOL MenuPanelClaims(UIView *v) {
 static void ApplyDecor(UIView *v, CGRect b, CGFloat radius) {
     if (![NSStringFromClass(v.class) isEqualToString:@"XCMenuCardView"] && (MenuCardActiveIn(v) || MenuPanelClaims(v))) { HideDecor(v); return; }   // the stock card's outline: the list card has its own
     if (!OwnsItsLook(v) && SameShapeAncestorDecorated(v, b)) { HideDecor(v); return; }
+    if (IsBigSquare(b.size) && ![NSStringFromClass(v.class) isEqualToString:@"XCMenuCardView"]) radius = BigTileRadius(b.size);
     BOOL dark = IsDarkUI(v);
     CGFloat shortSide = MIN(b.size.width, b.size.height);
     BOOL circle = fabs(b.size.width - b.size.height) < 2.0 && radius >= shortSide / 2.0 - 0.5;
@@ -777,7 +771,7 @@ static void ApplyDecor(UIView *v, CGRect b, CGFloat radius) {
     BOOL wantEdges  = gRim > 0.001 || gEdgeDark > 0.001 || gInner > 0.02;
     BOOL wantSheen  = !lowPower && gSheen > 0.001 && gReflect > 0.001;
     BOOL wantHot    = !lowPower && gHot > 0.001 && gReflect > 0.001;
-    BOOL wantStreak = !lowPower && gReflect > 0.001;
+    BOOL wantStreak = !lowPower && gHot > 0.001 && gReflect > 0.001;
     BOOL wantShade  = circle && !lowPower;
 
     // Increase Contrast: the rim, the sheen and the darkened edge are low-contrast by design, so on this
@@ -1376,10 +1370,11 @@ static void SyncGlassIn(UIView *root, BOOL want, CGFloat radius, BOOL dark, int 
             NSUInteger si = [sib indexOfObject:s], gi = [sib indexOfObject:g];
             if (g.superview != root || gi == NSNotFound || gi != si + 1) [root insertSubview:g aboveSubview:s];
             if (!CGRectEqualToRect(g.frame, s.frame)) g.frame = s.frame;
-            g.layer.cornerCurve = GlassCurve(s.bounds.size, radius);
-            g.layer.cornerRadius = radius;
+            CGFloat gr = IsBigSquare(s.bounds.size) ? BigTileRadius(s.bounds.size) : radius;
+            g.layer.cornerCurve = GlassCurve(s.bounds.size, gr);
+            g.layer.cornerRadius = gr;
             g.layer.masksToBounds = YES;
-            g.glassRadius = radius;
+            g.glassRadius = gr;
             g.glassDark = dark;
             // base tint on the glass itself (the stock background view is alpha 0): a light veil, as on the
             // reference, where an off tile is clearly lighter and more vivid than the page around it.
@@ -1659,6 +1654,7 @@ static UIView *SliderTrackParent(UIView *root, UIView *slider, int depth) {
 }
 
 static void SyncGlass(UIView *v, CCKind kind, CGFloat radius, BOOL dark, BOOL enabled) {
+    if (IsBigSquare(v.bounds.size)) radius = BigTileRadius(v.bounds.size);
     BOOL want = enabled && gRefract && GlassRendererReady();
     if (kind == CCKindSlider) {
         BOOL under = HasTemplateSibling(v);

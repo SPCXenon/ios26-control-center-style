@@ -135,7 +135,7 @@ static void WritePrefs(NSDictionary *values) {
 static NSDictionary *PresetFor(NSString *name) {
     if ([name isEqualToString:@"ios27"]) return @{
         @"glassTint": @0.55, @"rimIntensity": @0.45, @"rimWidth": @0.7, @"sheen": @0.035,
-        @"innerRim": @0.15, @"glow": @0.05, @"reflect": @0.6, @"edgeDark": @0.3,
+        @"innerRim": @0.0, @"glow": @0.0, @"reflect": @0.6, @"edgeDark": @0.0,
         @"chromaDispersion": @0.35, @"fillTint": @0.0, @"glassBlurRadius": @20, @"specularStyle": @1 };
     if ([name isEqualToString:@"ios26"]) return @{
         @"glassTint": @0.80, @"rimIntensity": @0.60, @"rimWidth": @0.9, @"sheen": @0.07,
