@@ -3791,6 +3791,45 @@ static void AdoptMenuScroll(UIScrollView *sc) {
     objc_setAssociatedObject(sc, kAdopted, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+// The stock rows insist on their own height (69 pt), and a stack held to the card's row heights squeezes the
+// first rows to make room, some to nothing: the networks that "were missing". So after the stack's own layout
+// the rows are placed one under the other at the card's heights.
+static Class MenuStackOwnClass(id self) {
+    Class c = object_getClass(self);
+    while (c && strncmp(class_getName(c), "XCMenuStack_", 12) != 0) c = class_getSuperclass(c);
+    return c;
+}
+static void xcst_layout(UIStackView *self, SEL _cmd) {
+    Class sup = class_getSuperclass(MenuStackOwnClass(self));
+    ((void (*)(id, SEL))class_getMethodImplementation(sup, _cmd))(self, _cmd);
+    CGFloat y = 0.0;
+    for (UIView *r in self.arrangedSubviews) {
+        if (r.hidden || ![NSStringFromClass(r.class) isEqualToString:@"CCUIMenuModuleItemView"]) continue;
+        CGRect f = CGRectMake(0.0, y, self.bounds.size.width, MenuRowHeight(r));
+        if (!CGRectEqualToRect(r.frame, f)) r.frame = f;
+        y = CGRectGetMaxY(f);
+    }
+}
+static BOOL xcst_inside(UIStackView *self, SEL _cmd, CGPoint p, UIEvent *e) {
+    for (UIView *r in self.subviews) if (!r.hidden && CGRectContainsPoint(r.frame, p)) return YES;
+    return CGRectContainsPoint(self.bounds, p);
+}
+
+static void AdoptMenuStack(UIStackView *st) {
+    if (object_getClass(st) != [st class]) return;   // already ours, or observed
+    NSString *name = [@"XCMenuStack_" stringByAppendingString:NSStringFromClass([st class])];
+    Class c = NSClassFromString(name);
+    if (!c) {
+        c = objc_allocateClassPair([st class], name.UTF8String, 0);
+        if (!c) return;
+        class_addMethod(c, @selector(layoutSubviews), (IMP)xcst_layout, "v@:");
+        class_addMethod(c, @selector(pointInside:withEvent:), (IMP)xcst_inside, "B@:{CGPoint=dd}@");
+        objc_registerClassPair(c);
+    }
+    object_setClass(st, c);
+    [st setNeedsLayout];
+}
+
 // Top of the first row and bottom of the last one, in the scroll view's content.
 static BOOL MenuRowExtent(UIScrollView *sc, CGFloat *first, CGFloat *last) {
     CGFloat lo = CGFLOAT_MAX, hi = -CGFLOAT_MAX;
@@ -3991,6 +4030,9 @@ static void LayoutMenuContent(UIView *content) {
             if (h > 0.0 && fabs(st.frame.size.height - h) > 0.5) {
                 CGRect f = st.frame; f.size.height = h; st.frame = f;
             }
+            AdoptMenuStack((UIStackView *)st);
+            [st setNeedsLayout];
+            [st layoutIfNeeded];   // the extent below is read from the rows as they are now placed
         }
         if (fabs(sc.contentSize.width - W) > 0.5) sc.contentSize = CGSizeMake(W, sc.contentSize.height);
         AdoptMenuScroll(sc);
