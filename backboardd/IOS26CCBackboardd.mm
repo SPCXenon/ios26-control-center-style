@@ -772,6 +772,22 @@ float2 backdropSampleUV(float2 capturePx,
     return clamp(sampleUV, 0.0, 1.0);
 }
 
+// A transparent sample means the bent ray left the captured page: walk back toward the middle of the
+// shape until there is content (after dylv's Liquid (Gl)ass, 22 Oct 2026).
+float4 lgRescueSample(texture2d<float, access::sample> src, sampler s,
+                      constant Uniforms &u, float2 uv)
+{
+    float4 c = src.sample(s, uv);
+    if (c.a >= 0.01) return c;
+    float2 centre = (u.shapeSize.x > 0.5 && u.shapeSize.y > 0.5)
+        ? (u.shapeOrigin + u.shapeSize * 0.5) / u.resolution : float2(0.5);
+    for (int i = 1; i <= 8; i++) {
+        c = src.sample(s, clamp(mix(uv, centre, float(i) * 0.05), 0.0, 1.0));
+        if (c.a >= 0.01) return c;
+    }
+    return c;
+}
+
 float4 liquidGlassPixel(texture2d<float, access::sample> src,
                         texture2d<float, access::sample> glyphMask,
                         constant Uniforms &u, uint2 gid, uint2 dimensions)
@@ -1016,7 +1032,7 @@ float4 liquidGlassPixel(texture2d<float, access::sample> src,
     float4 fallback = float4(0.0);
     bool loadedFallback = false;
     if (greenSample.a < 0.01) {
-        fallback = src.sample(s, captureUV);
+        fallback = lgRescueSample(src, s, u, captureUV);
         loadedFallback = true;
         greenSample = fallback;
     }
@@ -1036,7 +1052,7 @@ float4 liquidGlassPixel(texture2d<float, access::sample> src,
             float4 sample = glassSampleB(src, s, uv, u, 4, 1.7 * float(i), edgeSharp);
             if (sample.a < 0.01) {
                 if (!loadedFallback) {
-                    fallback = src.sample(s, captureUV);
+                    fallback = lgRescueSample(src, s, u, captureUV);
                     loadedFallback = true;
                 }
                 sample = fallback;
@@ -1054,7 +1070,7 @@ float4 liquidGlassPixel(texture2d<float, access::sample> src,
             float4 sample = glassSampleB(src, s, uv, u, 4, 0.9 + 1.7 * float(i), edgeSharp);
             if (sample.a < 0.01) {
                 if (!loadedFallback) {
-                    fallback = src.sample(s, captureUV);
+                    fallback = lgRescueSample(src, s, u, captureUV);
                     loadedFallback = true;
                 }
                 sample = fallback;
