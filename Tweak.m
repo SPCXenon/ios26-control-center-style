@@ -3366,6 +3366,34 @@ static void new_item_setHidden(UIView *self, SEL _cmd, BOOL hidden) {
     orig_item_setHidden(self, _cmd, hidden);
 }
 
+// A hidden row never lays itself out, so a device or network that turns up in one would stay unseen: the
+// open card reads its rows a few times a second and lays out again when they changed.
+static const void *kMenuRowsKey = &kMenuRowsKey;
+static BOOL MenuRowHasText(UIView *item);
+static void RestorePageAlphas(UIView *panel);
+
+static void CheckMenuRows(UIView *content) {
+    NSMutableString *sig = [NSMutableString string], *log = [NSMutableString string];
+    UIScrollView *sc = nil;
+    NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:content];
+    for (NSUInteger i = 0; i < q.count && i < 300; i++) {
+        for (UIView *a in q[i].subviews) {
+            if (!sc && [a isKindOfClass:UIScrollView.class]) sc = (UIScrollView *)a;
+            if (![NSStringFromClass(a.class) isEqualToString:@"CCUIMenuModuleItemView"]) { [q addObject:a]; continue; }
+            BOOL has = MenuRowHasText(a);
+            [sig appendString:has ? @"1" : @"0"];
+            [log appendFormat:@" [%d %d %@]", has, a.hidden, NSStringFromCGRect(a.frame)];
+        }
+    }
+    if ([objc_getAssociatedObject(content, kMenuRowsKey) isEqualToString:sig]) return;
+    objc_setAssociatedObject(content, kMenuRowsKey, sig, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    [content setNeedsLayout];
+    static int told;
+    if (told++ < 16)
+        MenuLog([NSString stringWithFormat:@"rows %@ scroll=%@ content=%@ enabled=%d:%@\n", sig, NSStringFromCGRect(sc.frame),
+                 NSStringFromCGSize(sc.contentSize), sc.scrollEnabled, log]);
+}
+
 // The stock close does not always lay the content out again: watch for it going away.
 static void WatchMenuCard(UIView *content) {
     __weak UIView *wc = content;
@@ -3375,6 +3403,8 @@ static void WatchMenuCard(UIView *content) {
         BOOL gone = !c.window || c.hidden || c.alpha < 0.05 || c.bounds.size.width < 250.0 || c.bounds.size.height < 150.0 ||
                     c.superview.hidden || c.superview.alpha < 0.05;
         if (gone) { CloseMenuCard(c); return; }
+        CheckMenuRows(c);
+        if (c.superview) RestorePageAlphas(c.superview);
         WatchMenuCard(c);
     });
 }
@@ -3385,10 +3415,13 @@ static void WatchMenuCard(UIView *content) {
 static NSMapTable<UIView *, NSNumber *> *gPageAlphas;   // weak keys
 
 static void SnapshotPageAlphas(UIView *root, int depth, int *budget) {
-    if (depth > 10 || *budget <= 0) return;
+    if (depth > 24 || *budget <= 0) return;
     for (UIView *s in root.subviews) {
-        if ((*budget)-- <= 0) return;
         if (s.hidden) continue;
+        // only what is on screen: the other pages of Control Center must not use up the budget
+        CGRect on = [s convertRect:s.bounds toView:nil];
+        if (on.size.width > 0.5 && !CGRectIntersectsRect(on, UIScreen.mainScreen.bounds)) continue;
+        if ((*budget)-- <= 0) return;
         if (s.alpha >= 0.99 && s.layer.opacity >= 0.99) [gPageAlphas setObject:@(s.alpha) forKey:s];
         SnapshotPageAlphas(s, depth + 1, budget);
     }
@@ -3399,13 +3432,19 @@ static void RestorePageAlphas(UIView *panel) {
     for (UIView *s in gPageAlphas.keyEnumerator.allObjects) {
         if (!s.window) continue;
         CALayer *pl = s.layer.presentationLayer;
-        BOOL faded = s.alpha < 0.99 || s.layer.opacity < 0.99 || (pl && pl.opacity < 0.99);
+        BOOL gone = s.hidden && strncmp(class_getName(object_getClass(s)), "CCUI", 4) == 0;   // a tile or page the stock menu hid
+        BOOL faded = gone || s.alpha < 0.99 || s.layer.opacity < 0.99 || (pl && pl.opacity < 0.99);
         if (!faded) continue;
         if ([s isKindOfClass:XCGlassView.class] || [s isKindOfClass:XCMenuCardView.class]) continue;
         if ([s isDescendantOfView:panel] || [panel isDescendantOfView:s]) continue;
         NSString *n = NSStringFromClass(s.class);
         if ([n containsString:@"Material"] || [n containsString:@"Backdrop"]) continue;
         for (NSString *k in s.layer.animationKeys) if ([k hasPrefix:@"opacity"]) [s.layer removeAnimationForKey:k];
+        if (gone) {
+            static int told;
+            if (told++ < 12) MenuLog([NSString stringWithFormat:@"page view put back: %@ %@\n", NSStringFromClass(object_getClass(s)), NSStringFromCGRect(s.frame)]);
+            s.hidden = NO;
+        }
         s.alpha = [gPageAlphas objectForKey:s].doubleValue;
         s.layer.opacity = 1.0;
     }
@@ -3708,6 +3747,50 @@ static CGFloat MenuRowHeight(UIView *item) {
     return lines > 1 ? 58.0 : 44.0;
 }
 
+// The list is all rows, the rows are controls and the stock card has its own slide-to-pick gesture, so a drag
+// never scrolled. The scroll view is let through, and a drag that scrolls takes the touch from everything else.
+@interface XCMenuScrollTarget : NSObject
+- (void)panned:(UIPanGestureRecognizer *)pan;
+@end
+@implementation XCMenuScrollTarget
+- (void)panned:(UIPanGestureRecognizer *)pan {
+    UIScrollView *sc = (UIScrollView *)pan.view;
+    if (pan.state != UIGestureRecognizerStateBegan || sc.contentSize.height <= sc.bounds.size.height + 1.0) return;
+    NSMutableArray<UIView *> *views = [NSMutableArray array];
+    for (UIView *v = sc; v && views.count < 5; v = v.superview) {
+        [views addObject:v];
+        if (object_getClass(v) == gMenuContentClass) break;
+    }
+    for (UIView *st in sc.subviews) [views addObjectsFromArray:st.subviews];
+    for (UIView *v in views)
+        for (UIGestureRecognizer *g in v.gestureRecognizers)
+            if (g != pan && g.enabled) { g.enabled = NO; g.enabled = YES; }
+}
+@end
+
+static BOOL xcsc_cancel(id self, SEL _cmd, UIView *v) { return YES; }
+static BOOL xcsc_together(id self, SEL _cmd, UIGestureRecognizer *a, UIGestureRecognizer *b) { return YES; }
+
+static void AdoptMenuScroll(UIScrollView *sc) {
+    static const void *kAdopted = &kAdopted;
+    if (!sc || objc_getAssociatedObject(sc, kAdopted) || object_getClass(sc) != [sc class]) return;
+    NSString *name = [@"XCMenuScroll_" stringByAppendingString:NSStringFromClass([sc class])];
+    Class c = NSClassFromString(name);
+    if (!c) {
+        c = objc_allocateClassPair([sc class], name.UTF8String, 0);
+        if (!c) return;
+        class_addMethod(c, @selector(touchesShouldCancelInContentView:), (IMP)xcsc_cancel, "B@:@");
+        class_addMethod(c, @selector(gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:), (IMP)xcsc_together, "B@:@@");
+        objc_registerClassPair(c);
+    }
+    object_setClass(sc, c);
+    static XCMenuScrollTarget *target;
+    if (!target) target = [XCMenuScrollTarget new];
+    [sc.panGestureRecognizer addTarget:target action:@selector(panned:)];
+    sc.canCancelContentTouches = YES;
+    objc_setAssociatedObject(sc, kAdopted, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 // Top of the first row and bottom of the last one, in the scroll view's content.
 static BOOL MenuRowExtent(UIScrollView *sc, CGFloat *first, CGFloat *last) {
     CGFloat lo = CGFLOAT_MAX, hi = -CGFLOAT_MAX;
@@ -3910,10 +3993,17 @@ static void LayoutMenuContent(UIView *content) {
             }
         }
         if (fabs(sc.contentSize.width - W) > 0.5) sc.contentSize = CGSizeMake(W, sc.contentSize.height);
-        CGFloat first = 0.0, last = 0.0;   // a list that fits starts at its first row, never scrolled part way
-        if (!sc.isDragging && !sc.isDecelerating && MenuRowExtent(sc, &first, &last) &&
-            last - first <= lf.size.height + 1.0 && fabs(sc.contentOffset.y - first) > 0.5)
-            sc.contentOffset = CGPointMake(0.0, first);
+        AdoptMenuScroll(sc);
+        CGFloat first = 0.0, last = 0.0;
+        if (sc && MenuRowExtent(sc, &first, &last)) {
+            // the stock card sizes what can be scrolled for its own rows and height
+            CGFloat whole = MAX(last, lf.size.height);
+            if (fabs(sc.contentSize.height - whole) > 0.5) sc.contentSize = CGSizeMake(W, whole);
+            if (!sc.scrollEnabled) sc.scrollEnabled = YES;
+            // a list that fits starts at its first row, never scrolled part way
+            if (!sc.isDragging && !sc.isDecelerating && last - first <= lf.size.height + 1.0 && fabs(sc.contentOffset.y - first) > 0.5)
+                sc.contentOffset = CGPointMake(0.0, first);
+        }
     }
     // everything else on the way down is stock chrome
     {
@@ -4136,7 +4226,7 @@ static void MenuNoteTouch(UIWindow *w, UIEvent *e) {
                 objc_setAssociatedObject(s, kMenuSnapKey, [tile snapshotViewAfterScreenUpdates:NO], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 if (!gPageAlphas) gPageAlphas = [NSMapTable weakToStrongObjectsMapTable];
                 [gPageAlphas removeAllObjects];
-                int budget = 1200;
+                int budget = 6000;
                 SnapshotPageAlphas(w, 0, &budget);
                 return;
             }
@@ -4146,7 +4236,7 @@ static void MenuNoteTouch(UIWindow *w, UIEvent *e) {
         if (!MenuCardActiveIn(w)) {
             if (!gPageAlphas) gPageAlphas = [NSMapTable weakToStrongObjectsMapTable];
             [gPageAlphas removeAllObjects];
-            int budget = 1500;
+            int budget = 6000;
             SnapshotPageAlphas(w, 0, &budget);
         }
         return;
@@ -4221,6 +4311,7 @@ static void RowSpinner(UIView *item) {
 }
 
 static NSMapTable<UITouch *, UIView *> *gRowTouches;
+static const void *kRowStartKey = &kRowStartKey;
 
 static void MenuRowTouch(UIWindow *w, UIEvent *e) {
     if (!gEnabled || !gStyleMenus) return;
@@ -4231,7 +4322,13 @@ static void MenuRowTouch(UIWindow *w, UIEvent *e) {
             UIView *item = MenuItemFor(hit);
             if (!item || !InOpenMenuCard(item)) continue;
             [gRowTouches setObject:item forKey:t];
+            objc_setAssociatedObject(item, kRowStartKey, [NSValue valueWithCGPoint:[t locationInView:w]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             RowLight(item, YES);
+        } else if (t.phase == UITouchPhaseMoved) {   // a drag scrolls, it does not pick
+            UIView *item = [gRowTouches objectForKey:t];
+            if (!item) continue;
+            CGPoint from = [(NSValue *)objc_getAssociatedObject(item, kRowStartKey) CGPointValue], at = [t locationInView:w];
+            if (hypot(at.x - from.x, at.y - from.y) > 10.0) { [gRowTouches removeObjectForKey:t]; RowLight(item, NO); }
         } else if (t.phase == UITouchPhaseEnded || t.phase == UITouchPhaseCancelled) {
             UIView *item = [gRowTouches objectForKey:t];
             if (!item) continue;
