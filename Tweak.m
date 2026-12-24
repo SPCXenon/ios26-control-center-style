@@ -3219,6 +3219,7 @@ static const void *kMenuFooterKey = &kMenuFooterKey;   // on the settings row: h
 static const void *kMenuSrcKey  = &kMenuSrcKey;    // on the card's content view: where the tile is (window coordinates)
 static const void *kMenuCardKey = &kMenuCardKey;   // on the card's content view: its XCMenuCardView
 static const void *kMenuOpenKey = &kMenuOpenKey;   // set while the card is up
+static const void *kMenuShownFooterKey = &kMenuShownFooterKey;   // on the content: a settings row the card unhid
 static const void *kMenuHiddenKey = &kMenuHiddenKey; // on the content view: the views the card hid (given back when it closes)
 
 static void MenuHide(UIView *content, UIView *v) {
@@ -3303,6 +3304,9 @@ static void CloseMenuCard(UIView *content) {
         NSHashTable *t = objc_getAssociatedObject(c, kMenuHiddenKey);
         for (UIView *v in t.allObjects) v.hidden = NO;
         [t removeAllObjects];
+        // the settings row the card showed must not stay on the tile
+        ((UIView *)objc_getAssociatedObject(c, kMenuShownFooterKey)).hidden = YES;
+        objc_setAssociatedObject(c, kMenuShownFooterKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         UIView *panel = c.superview;
         for (UIView *v in panel.subviews) {
             if (![NSStringFromClass(v.class) isEqualToString:@"CCUIControlTemplateView"]) continue;
@@ -3343,12 +3347,13 @@ static void (*orig_item_setHidden)(UIView *, SEL, BOOL);
 static void new_item_setHidden(UIView *self, SEL _cmd, BOOL hidden) {
     if (hidden && gEnabled && gStyleMenus) {
         UIView *content = self.superview;
+        for (int i = 0; i < 2 && content && !objc_getAssociatedObject(content, kMenuOpenKey); i++) content = content.superview;
         if (content && !objc_getAssociatedObject(content, kMenuOpenKey)) {
             content = nil;   // no card is up: a hide is the stock one and goes through
         }
-        if (content) {
+        if (content && ![self.superview isKindOfClass:UIStackView.class]) {
             BOOL lowest = YES;
-            for (UIView *s in content.subviews) {
+            for (UIView *s in self.superview.subviews) {
                 if (![NSStringFromClass(s.class) isEqualToString:@"CCUIMenuModuleItemView"]) continue;
                 if (s != self && s.frame.origin.y > self.frame.origin.y) { lowest = NO; break; }
             }
@@ -3773,12 +3778,6 @@ static void LayoutMenuContent(UIView *content) {
 
     UIView *list = nil, *footer = nil;
     NSMutableArray<UIView *> *thin = [NSMutableArray array];
-    for (UIView *s in content.subviews) {
-        if (s.bounds.size.height < 1.5 && !s.subviews.count) { [thin addObject:s]; continue; } // separators
-        if ([NSStringFromClass(s.class) isEqualToString:@"CCUIMenuModuleItemView"]) {         // the footer is the lowest row
-            if (!footer || s.frame.origin.y > footer.frame.origin.y) footer = s;
-        }
-    }
     // the list is whatever holds the scroll view, however deep: the scroll view and every holder on the way fill
     // the space, everything else in the stock card (title, status line, glyph in its circle, the dark well) goes
     UIScrollView *sc = nil;
@@ -3787,15 +3786,33 @@ static void LayoutMenuContent(UIView *content) {
         for (int d = 0; d < 5 && !sc && q.count; d++) {
             NSMutableArray<UIView *> *nx = [NSMutableArray array];
             for (UIView *n in q) for (UIView *c in n.subviews) {
-                if (c == footer) continue;
                 if ([c isKindOfClass:UIScrollView.class]) { sc = (UIScrollView *)c; break; }
                 [nx addObject:c];
             }
             q = nx;
         }
     }
-    NSMutableArray<UIView *> *chain = [NSMutableArray array];   // scroll view up to (not including) the content
-    for (UIView *v = sc; v && v != content; v = v.superview) [chain addObject:v];
+    // The settings row is the menu row outside the scroll view. Opened from a tile on the main page it sits one
+    // level down, in a wrapper beside the tile's own face; from the connectivity page it is in the content itself.
+    {
+        NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:content];
+        for (NSUInteger i = 0; i < q.count && i < 60; i++) {
+            for (UIView *c in q[i].subviews) {
+                if (c == sc) continue;
+                if (![NSStringFromClass(c.class) isEqualToString:@"CCUIMenuModuleItemView"]) { [q addObject:c]; continue; }
+                if (!footer || c.frame.origin.y > footer.frame.origin.y) footer = c;
+            }
+        }
+    }
+    UIView *host = footer && sc && [sc isDescendantOfView:footer.superview] ? footer.superview : content;
+    for (UIView *v = host; v != content; v = v.superview) {   // the wrapper takes the whole card area
+        if (v.hidden) v.hidden = NO;
+        if (!CGRectEqualToRect(v.frame, v.superview.bounds)) v.frame = v.superview.bounds;
+    }
+    for (UIView *s in host.subviews)
+        if (s.bounds.size.height < 1.5 && !s.subviews.count) [thin addObject:s];   // separators
+    NSMutableArray<UIView *> *chain = [NSMutableArray array];   // scroll view up to (not including) its host
+    for (UIView *v = sc; v && v != host; v = v.superview) [chain addObject:v];
     list = chain.count ? chain.lastObject : nil;
     // No header: the iOS 27 Wi-Fi, Bluetooth and AirDrop lists (reference recordings) are rows and nothing
     // else, the first row starting a few points under the top edge. The module icon, title and status
@@ -3849,7 +3866,7 @@ static void LayoutMenuContent(UIView *content) {
         if (!CGRectEqualToRect(t.frame, tf)) t.frame = tf;
     }
     if (footer && !CGRectEqualToRect(footer.frame, CGRectMake(x0, footerY, W, footerH))) footer.frame = CGRectMake(x0, footerY, W, footerH);
-    if (footer) { if (footer.hidden) footer.hidden = NO; if (footer.alpha < 1.0) footer.alpha = 1.0; }   // the stock card keeps its settings row hidden until it is full size
+    if (footer) { if (footer.hidden) { footer.hidden = NO; objc_setAssociatedObject(content, kMenuShownFooterKey, footer, OBJC_ASSOCIATION_RETAIN_NONATOMIC); } if (footer.alpha < 1.0) footer.alpha = 1.0; }   // the stock card keeps its settings row hidden until it is full size
     if (list) {
         if (list.hidden) list.hidden = NO;
         CGRect lf = CGRectMake(x0, oy + top, W, MAX(0.0, footerY - 0.5 - (oy + top)));
@@ -3901,10 +3918,15 @@ static void LayoutMenuContent(UIView *content) {
     // everything else on the way down is stock chrome
     {
         NSMutableArray<UIView *> *holders = [NSMutableArray arrayWithObject:content];
+        for (UIView *v = host; v != content; v = v.superview) [holders addObject:v];
         for (UIView *v in chain) if (v != sc) [holders addObject:v];
         for (UIView *h in holders) for (UIView *s in h.subviews) {
+            if ([host isDescendantOfView:s]) continue;
             if ([s isKindOfClass:UIActivityIndicatorView.class]) {
-                CGPoint mid = [content convertPoint:CGPointMake(x0 + W / 2.0, oy + Hc / 2.0) toView:h];
+                // in the middle while the list is empty; once names are there, out of their way at the top right
+                BOOL empty = !sc || !MenuRowExtent(sc, &(CGFloat){0.0}, &(CGFloat){0.0});
+                CGPoint at = empty ? CGPointMake(x0 + W / 2.0, oy + (Hc - footerH) / 2.0) : CGPointMake(x0 + W - 26.0, oy + top + 22.0);
+                CGPoint mid = [content convertPoint:at toView:h];
                 if (!CGPointEqualToPoint(s.center, mid)) s.center = mid;
                 continue;
             }
@@ -4312,7 +4334,7 @@ static void StyleMenuItem(UIView *item, BOOL entering) {
     }
 
     CGSize b = item.bounds.size;
-    BOOL footer = item.superview == content;
+    BOOL footer = ![item.superview isKindOfClass:UIStackView.class];
     if (footer && content) LayoutMenuContent(content);   // the controller may lay the card out after the card view did: once more after the settings row
     NSMutableArray<UIView *> *labs = [NSMutableArray array];
     NSMutableArray<UIView *> *seps = [NSMutableArray array];
