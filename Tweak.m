@@ -3275,6 +3275,17 @@ static void MenuShift(UIView *content, CGSize ws, CGFloat dy) {
 // whatever else the card hid, and the card's own glass goes.
 static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc);
 
+// Control Center takes about this long to fly its own tile home after a close. Until then the card stands in for it.
+static const CFTimeInterval kMenuHandoff = 0.8;
+static const void *kMenuShownKey = &kMenuShownKey;   // on the card: where it is on screen while open
+static const void *kMenuSnapKey  = &kMenuSnapKey;    // on the content: a picture of the tile, taken at the touch
+static const void *kMenuStandKey = &kMenuStandKey;   // on the card: that picture, while it stands over the tile
+
+static void DropTileStandIn(XCMenuCardView *mc) {
+    [(UIView *)objc_getAssociatedObject(mc, kMenuStandKey) removeFromSuperview];
+    objc_setAssociatedObject(mc, kMenuStandKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 static CFTimeInterval MenuMorphTime(void);
 static const void *kMenuClosingUntilKey = &kMenuClosingUntilKey;   // on the content: layouts are left alone until then
 static const void *kMenuClosingKey = &kMenuClosingKey;             // on the card: it is on its way back into the tile
@@ -3312,25 +3323,12 @@ static void CloseMenuCard(UIView *content) {
         // the card goes back into its tile first; the stock card (the page-sized flash of the expanded module) and the
         // tile's glyph stay out of sight until it has arrived
         AnimateMenuCardClose(content, mc);
-        objc_setAssociatedObject(content, kMenuClosingUntilKey, @(CACurrentMediaTime() + MenuMorphTime() + 0.1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(content, kMenuClosingUntilKey, @(CACurrentMediaTime() + kMenuHandoff + 0.1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         CABasicAnimation *o = [CABasicAnimation animationWithKeyPath:@"opacity"];
         o.fromValue = @1.0; o.toValue = @0.0; o.duration = 0.1;
         o.fillMode = kCAFillModeForwards; o.removedOnCompletion = NO;
         [content.layer addAnimation:o forKey:@"xc.menu.out"];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((MenuMorphTime() + 0.08) * NSEC_PER_SEC)), dispatch_get_main_queue(), restore);
-        // the tile's own glyph fades in under the card as it arrives, not after it is gone
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MenuMorphTime() * 0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            UIView *c = wc;
-            if (!c || objc_getAssociatedObject(c, kMenuOpenKey)) return;
-            for (UIView *v in c.superview.subviews) {
-                if (![NSStringFromClass(v.class) isEqualToString:@"CCUIControlTemplateView"]) continue;
-                CABasicAnimation *g = [CABasicAnimation animationWithKeyPath:@"opacity"];
-                g.fromValue = @0.0; g.toValue = @1.0; g.duration = MenuMorphTime() * 0.4;
-                v.hidden = NO;   // hidden while the list was up: without this the tile stays empty until the end
-                v.layer.opacity = 1.0;
-                [v.layer addAnimation:g forKey:@"xc.menu.glyph"];
-            }
-        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMenuHandoff * NSEC_PER_SEC)), dispatch_get_main_queue(), restore);
     } else {
         if (mc) mc.hidden = YES;
         restore();
@@ -3607,7 +3605,7 @@ static CGFloat MenuTileRadius(CGSize s) {
 static void AnimateMenuCardOpen(XCMenuCardView *card, UIView *content, CGRect from, CGRect to, CGFloat toR) {
     objc_setAssociatedObject(card, kMenuCloseTokenKey, @([objc_getAssociatedObject(card, kMenuCloseTokenKey) integerValue] + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(card, kMenuClosingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [card.layer removeAnimationForKey:@"xc.menu.fade"];
+    DropTileStandIn(card);
     if (!MotionAllowed() || from.size.width < 20.0 || from.size.height < 20.0) { MorphStop(card); return; }
     MorphStart(card, from, MenuTileRadius(from.size), to, toR, NO);
     // the rows come in after the shape, not with it
@@ -3626,7 +3624,9 @@ static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc) {
     UIView *host = mc.superview;
     if (!MotionAllowed() || !sv || !win || !host || !mc.window) { MorphStop(mc); mc.hidden = YES; return; }
     CGRect src = sv.CGRectValue;
-    CGRect cur = [host convertRect:mc.frame toView:win];
+    // not converted from the panel: the stock close has already moved it, which dropped the card below its tile
+    NSValue *shown = objc_getAssociatedObject(mc, kMenuShownKey);
+    CGRect cur = shown ? shown.CGRectValue : [host convertRect:mc.frame toView:win];
     if (src.size.width < 20.0 || src.size.height < 20.0 || cur.size.width < 20.0) { MorphStop(mc); mc.hidden = YES; return; }
     NSInteger token = [objc_getAssociatedObject(mc, kMenuCloseTokenKey) integerValue] + 1;
     objc_setAssociatedObject(mc, kMenuCloseTokenKey, @(token), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -3635,16 +3635,27 @@ static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc) {
     if (host != win) { [mc removeFromSuperview]; [win addSubview:mc]; }
     mc.transform = CGAffineTransformIdentity;
     MorphStart(mc, cur, fromR, src, MenuTileRadius(src.size), YES);
-    CABasicAnimation *f = [CABasicAnimation animationWithKeyPath:@"opacity"];
-    f.fromValue = @1.0; f.toValue = @0.0;
-    f.beginTime = CACurrentMediaTime() + MenuMorphTime() * 0.7; f.duration = MenuMorphTime() * 0.3;
-    f.fillMode = kCAFillModeBoth; f.removedOnCompletion = NO;
-    [mc.layer addAnimation:f forKey:@"xc.menu.fade"];
+    DropTileStandIn(mc);
+    UIView *snap = objc_getAssociatedObject(content, kMenuSnapKey);
+    if (snap) {   // the tile's glyph and label arrive with the shape
+        snap.userInteractionEnabled = NO;
+        snap.transform = CGAffineTransformIdentity;
+        snap.frame = src;
+        snap.alpha = 1.0;
+        [win addSubview:snap];
+        objc_setAssociatedObject(mc, kMenuStandKey, snap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        a.fromValue = @0.0; a.toValue = @1.0;
+        a.beginTime = CACurrentMediaTime() + MenuMorphTime() * 0.55; a.duration = MenuMorphTime() * 0.45;
+        a.fillMode = kCAFillModeBackwards;
+        [snap.layer addAnimation:a forKey:@"xc.menu.snap"];
+    }
     __weak XCMenuCardView *wm = mc;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((MenuMorphTime() + 0.05) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((kMenuHandoff + 0.02) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         XCMenuCardView *m = wm;
         if (!m || [objc_getAssociatedObject(m, kMenuCloseTokenKey) integerValue] != token) return;   // opened again meanwhile
         MorphStop(m);
+        DropTileStandIn(m);
         m.hidden = YES;
         objc_setAssociatedObject(m, kMenuClosingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [m.layer removeAnimationForKey:@"xc.menu.fade"];
@@ -3690,6 +3701,25 @@ static CGFloat MenuRowHeight(UIView *item) {
         }
     }
     return lines > 1 ? 58.0 : 44.0;
+}
+
+// Top of the first row and bottom of the last one, in the scroll view's content.
+static BOOL MenuRowExtent(UIScrollView *sc, CGFloat *first, CGFloat *last) {
+    CGFloat lo = CGFLOAT_MAX, hi = -CGFLOAT_MAX;
+    NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:sc];
+    for (NSUInteger i = 0; i < q.count && i < 120; i++) {
+        for (UIView *a in q[i].subviews) {
+            if (![NSStringFromClass(a.class) isEqualToString:@"CCUIMenuModuleItemView"]) { [q addObject:a]; continue; }
+            if (a.hidden || a.bounds.size.height < 20.0) continue;
+            CGRect r = [a.superview convertRect:a.frame toView:sc];
+            lo = MIN(lo, CGRectGetMinY(r));
+            hi = MAX(hi, CGRectGetMaxY(r));
+        }
+    }
+    if (hi <= lo) return NO;
+    *first = lo;
+    *last = hi;
+    return YES;
 }
 
 // The reference menu card is less rounded than a tile, and the module cap (maxRadius, 46 pt)
@@ -3790,6 +3820,8 @@ static void LayoutMenuContent(UIView *content) {
             }
         }
         CGFloat rows = vis >= 2 ? sum : sum + (2 - vis) * 44.0;
+        CGFloat first = 0.0, last = 0.0;   // the stock stack can space the rows wider than asked
+        if (MenuRowExtent(sc, &first, &last)) rows = MAX(rows, last - first);
         CGFloat need = top + rows + 8.0 + (footer ? footerH + bottomPad : bottomPad);
         needH = MAX(112.0, MIN(MIN(504.0, ws.height * 0.62), ceil(need)));
         Hc = MIN(H, needH);
@@ -3861,13 +3893,22 @@ static void LayoutMenuContent(UIView *content) {
             }
         }
         if (fabs(sc.contentSize.width - W) > 0.5) sc.contentSize = CGSizeMake(W, sc.contentSize.height);
+        CGFloat first = 0.0, last = 0.0;   // a list that fits starts at its first row, never scrolled part way
+        if (!sc.isDragging && !sc.isDecelerating && MenuRowExtent(sc, &first, &last) &&
+            last - first <= lf.size.height + 1.0 && fabs(sc.contentOffset.y - first) > 0.5)
+            sc.contentOffset = CGPointMake(0.0, first);
     }
     // everything else on the way down is stock chrome
     {
         NSMutableArray<UIView *> *holders = [NSMutableArray arrayWithObject:content];
         for (UIView *v in chain) if (v != sc) [holders addObject:v];
         for (UIView *h in holders) for (UIView *s in h.subviews) {
-            if ([chain containsObject:s] || s == footer || [thin containsObject:s] || [s isKindOfClass:UIActivityIndicatorView.class]) continue;
+            if ([s isKindOfClass:UIActivityIndicatorView.class]) {
+                CGPoint mid = [content convertPoint:CGPointMake(x0 + W / 2.0, oy + Hc / 2.0) toView:h];
+                if (!CGPointEqualToPoint(s.center, mid)) s.center = mid;
+                continue;
+            }
+            if ([chain containsObject:s] || s == footer || [thin containsObject:s]) continue;
             MenuHide(content, s);
         }
     }
@@ -3936,6 +3977,7 @@ static void LayoutMenuContent(UIView *content) {
         NSArray *sib = panel.subviews;
         if (mc.superview != panel || [sib indexOfObject:mc] > [sib indexOfObject:content]) [panel insertSubview:mc belowSubview:content];
         if (!CGRectEqualToRect(mc.frame, cr)) mc.frame = cr;
+        objc_setAssociatedObject(mc, kMenuShownKey, [NSValue valueWithCGRect:CGRectOffset(cr, pwX, pwY + dy)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         mc.layer.cornerCurve = (gContinuous ? kCACornerCurveContinuous : kCACornerCurveCircular);
         mc.layer.cornerRadius = r;
         XCGlassView *g = nil;
@@ -4066,6 +4108,10 @@ static void MenuNoteTouch(UIWindow *w, UIEvent *e) {
             for (UIView *s in a.subviews) {
                 if (!gMenuContentClass || object_getClass(s) != gMenuContentClass || s.bounds.size.width >= 250.0 || s.bounds.size.width < 20.0) continue;
                 objc_setAssociatedObject(s, kMenuSrcKey, [NSValue valueWithCGRect:[s convertRect:s.bounds toView:nil]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                UIView *tile = s;   // the whole tile: its fill, glyph and label
+                while (tile.superview && fabs(tile.superview.bounds.size.width - s.bounds.size.width) < 2.0 &&
+                       fabs(tile.superview.bounds.size.height - s.bounds.size.height) < 2.0) tile = tile.superview;
+                objc_setAssociatedObject(s, kMenuSnapKey, [tile snapshotViewAfterScreenUpdates:NO], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 if (!gPageAlphas) gPageAlphas = [NSMapTable weakToStrongObjectsMapTable];
                 [gPageAlphas removeAllObjects];
                 int budget = 1200;
@@ -4313,7 +4359,7 @@ static void StyleMenuItem(UIView *item, BOOL entering) {
     for (UIView *sp in seps) sp.hidden = YES;
     if (content && !footer) {   // a row that gets its name later changes the height of the card
         NSNumber *prev = objc_getAssociatedObject(item, kRowTextKey);
-        CGFloat has = MenuRowHasText(item) ? MenuRowHeight(item) : 0.0;
+        CGFloat has = MenuRowHasText(item) ? MenuRowHeight(item) * 10000.0 + CGRectGetMaxY(item.frame) : 0.0;
         if (!prev || prev.doubleValue != has) {
             objc_setAssociatedObject(item, kRowTextKey, @(has), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             [content setNeedsLayout];
