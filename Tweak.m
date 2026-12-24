@@ -3248,28 +3248,77 @@ static BOOL IsListMenu(UIView *v) {
     return NO;
 }
 
-// The stock card is centred on screen; the list belongs at its tile. The whole stock card is moved there
-// (touches follow a view transform), and moved back when the list closes.
-static const void *kMenuShiftKey = &kMenuShiftKey;   // on the content view: the view that was moved
+// The stock card is centred on screen; the list belongs at its tile. The module's panel (or the holder
+// around it) is moved there by its centre. Where the content really is gets measured every frame while the
+// list is up: the stock open lays the holder out again after us, which put the card back in the middle.
+static const void *kMenuPlaceKey = &kMenuPlaceKey;   // on the content view: its XCPlace
+
+@interface XCPlace : NSObject
+@property (nonatomic, weak) UIView *content, *shell;
+@property (nonatomic) CGPoint want, stock, set;   // wanted content centre (window); the shell's centre as stock left it, and as we did
+@property (nonatomic) BOOL moved;
+@property (nonatomic, strong) CADisplayLink *link;
+- (void)apply;
+- (void)tick;
+@end
+
+@implementation XCPlace
+- (void)apply {
+    UIView *content = self.content, *shell = self.shell;
+    if (!content.window || !shell.superview) return;
+    for (NSString *k in shell.layer.animationKeys.copy)
+        if ([k hasPrefix:@"position"] || [k hasPrefix:@"transform"]) [shell.layer removeAnimationForKey:k];
+    CGPoint is = [content.superview convertPoint:content.center toView:nil];
+    CGPoint a = [shell.superview convertPoint:self.want fromView:nil];
+    CGPoint b = [shell.superview convertPoint:is fromView:nil];
+    CGPoint cur = shell.center;
+    if (!self.moved || fabs(cur.x - self.set.x) > 0.5 || fabs(cur.y - self.set.y) > 0.5) self.stock = cur;
+    if (fabs(a.x - b.x) < 0.5 && fabs(a.y - b.y) < 0.5) return;
+    shell.center = CGPointMake(cur.x + a.x - b.x, cur.y + a.y - b.y);
+    self.set = shell.center;
+    self.moved = YES;
+}
+- (void)tick {
+    if (!self.content || !objc_getAssociatedObject(self.content, kMenuOpenKey)) { [self.link invalidate]; self.link = nil; return; }
+    [self apply];
+}
+@end
 
 static void MenuUnshift(UIView *content) {
-    UIView *shell = objc_getAssociatedObject(content, kMenuShiftKey);
-    if (!shell) return;
-    shell.transform = CGAffineTransformIdentity;
-    objc_setAssociatedObject(content, kMenuShiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    XCPlace *p = objc_getAssociatedObject(content, kMenuPlaceKey);
+    if (!p) return;
+    [p.link invalidate];
+    p.link = nil;
+    UIView *shell = p.shell;   // only if it is still where we left it: otherwise the stock layout has placed it
+    if (p.moved && shell && fabs(shell.center.x - p.set.x) < 0.5 && fabs(shell.center.y - p.set.y) < 0.5) shell.center = p.stock;
+    objc_setAssociatedObject(content, kMenuPlaceKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-static void MenuShift(UIView *content, CGSize ws, CGFloat dy) {
-    UIView *shell = objc_getAssociatedObject(content, kMenuShiftKey);
-    if (!shell) {
-        shell = content;
-        while (shell.superview && shell.superview.bounds.size.width < ws.width - 12.0 &&
-               shell.superview.bounds.size.height < ws.height * 0.85) shell = shell.superview;
-        if (shell.bounds.size.width >= ws.width - 12.0 || !CGAffineTransformIsIdentity(shell.transform)) return;
-        objc_setAssociatedObject(content, kMenuShiftKey, shell, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+// `origin` is where the content view's top left belongs, in window coordinates.
+static void MenuPlace(UIView *content, CGSize ws, CGPoint origin) {
+    UIView *shell = content.superview;
+    if (!shell) return;
+    while (shell.superview.superview && shell.superview.bounds.size.width < ws.width - 12.0 &&
+           shell.superview.bounds.size.height < ws.height * 0.85) shell = shell.superview;
+    XCPlace *p = objc_getAssociatedObject(content, kMenuPlaceKey);
+    if (p && p.shell != shell) { MenuUnshift(content); p = nil; }
+    if (!p) {
+        p = [XCPlace new];
+        p.content = content;
+        p.shell = shell;
+        objc_setAssociatedObject(content, kMenuPlaceKey, p, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        static int told;
+        if (told++ < 8) MenuLog([NSString stringWithFormat:@"place: move %@ %@\n", NSStringFromClass(object_getClass(shell)), NSStringFromCGRect(shell.frame)]);
     }
-    CGAffineTransform t = CGAffineTransformMakeTranslation(0.0, dy);
-    if (!CGAffineTransformEqualToTransform(shell.transform, t)) shell.transform = t;
+    p.want = CGPointMake(origin.x + content.bounds.size.width / 2.0, origin.y + content.bounds.size.height / 2.0);
+    [p apply];
+}
+
+static void MenuPlaceHold(UIView *content) {   // once the list is marked open
+    XCPlace *p = objc_getAssociatedObject(content, kMenuPlaceKey);
+    if (!p || p.link) return;
+    p.link = [CADisplayLink displayLinkWithTarget:p selector:@selector(tick)];
+    [p.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
 
 // The card is gone (the content is a tile again, or off screen): the tile gets back its glyph, its label and
@@ -3329,10 +3378,11 @@ static void CloseMenuCard(UIView *content) {
         // the card goes back into its tile first; the stock card (the page-sized flash of the expanded module) and the
         // tile's glyph stay out of sight until it has arrived
         AnimateMenuCardClose(content, mc);
+        MenuUnshift(content);   // the card and the picture of the list are in the window now: the module goes home
         HoldPageStill(content.superview);
         objc_setAssociatedObject(content, kMenuClosingUntilKey, @(CACurrentMediaTime() + kMenuHandoff + 0.1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         CABasicAnimation *o = [CABasicAnimation animationWithKeyPath:@"opacity"];
-        o.fromValue = @1.0; o.toValue = @0.0; o.duration = 0.1;
+        o.fromValue = @1.0; o.toValue = @0.0; o.duration = 0.02;
         o.fillMode = kCAFillModeForwards; o.removedOnCompletion = NO;
         [content.layer addAnimation:o forKey:@"xc.menu.out"];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMenuHandoff * NSEC_PER_SEC)), dispatch_get_main_queue(), restore);
@@ -3548,6 +3598,7 @@ static void xcvc_willTransition(UIViewController *self, SEL _cmd, BOOL expanded)
     IMP o = VCOrigIMP(self, _cmd);
     if (o) ((void (*)(id, SEL, BOOL))o)(self, _cmd, expanded);
     if (!expanded && self.isViewLoaded) {
+        if (objc_getAssociatedObject(self.view, kMenuOpenKey)) HoldPageStill(self.view.superview);   // before this frame is drawn
         __weak UIView *wv = self.view;
         dispatch_async(dispatch_get_main_queue(), ^{ UIView *v = wv; if (v) CloseMenuCard(v); });
     }
@@ -3644,6 +3695,8 @@ static void MenuCardShape(XCMenuCardView *mc, CGRect f, CGFloat r) {
 @property (nonatomic) CFTimeInterval began;
 @property (nonatomic) BOOL closing;
 @property (nonatomic, strong) CADisplayLink *link;
+@property (nonatomic, weak) UIView *rows;        // opening: the list, scaled inside the shape
+@property (nonatomic, strong) UIView *ghost;     // closing: a picture of the list, going with the shape
 @end
 
 static const void *kMenuMorphKey = &kMenuMorphKey;
@@ -3656,6 +3709,8 @@ static XCShape ShapeOf(CGRect f, CGFloat r) {
 static void MorphStop(XCMenuCardView *card) {
     XCMorph *m = objc_getAssociatedObject(card, kMenuMorphKey);
     [m.link invalidate];
+    m.rows.layer.sublayerTransform = CATransform3DIdentity;
+    [m.ghost removeFromSuperview];
     objc_setAssociatedObject(card, kMenuMorphKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
@@ -3666,6 +3721,19 @@ static void MorphStop(XCMenuCardView *card) {
     double u = (CACurrentMediaTime() - self.began) / (self.closing ? XC_MORPH_CLOSE_TIME : XC_MORPH_OPEN_TIME);
     XCShape s = xcMorphAt(self.from, self.to, u, self.closing);
     MenuCardShape(card, CGRectMake(s.x - s.w / 2.0, s.y - s.h / 2.0, s.w, s.h), s.r);
+    UIView *rows = self.rows;
+    if (rows && self.to.w > 1.0 && self.to.h > 1.0) {
+        CGFloat sx = MAX(0.35, MIN(1.04, s.w / self.to.w)), sy = MAX(0.35, MIN(1.04, s.h / self.to.h));
+        CGFloat cx = CGRectGetMidX(rows.frame), cy = CGRectGetMidY(rows.frame);
+        CGFloat tx = s.x - cx - sx * (self.to.x - cx), ty = s.y - cy - sy * (self.to.y - cy);
+        rows.layer.sublayerTransform = CATransform3DConcat(CATransform3DMakeScale(sx, sy, 1.0), CATransform3DMakeTranslation(tx, ty, 0.0));
+    }
+    UIView *ghost = self.ghost;
+    if (ghost && self.from.w > 1.0 && self.from.h > 1.0) {
+        ghost.center = CGPointMake(s.x, s.y);
+        ghost.transform = CGAffineTransformMakeScale(s.w / self.from.w, s.h / self.from.h);
+        ghost.alpha = MAX(0.0, 1.0 - u / 0.45);
+    }
 }
 - (void)tick:(CADisplayLink *)link {
     XCMenuCardView *card = self.card;
@@ -3700,10 +3768,13 @@ static void AnimateMenuCardOpen(XCMenuCardView *card, UIView *content, CGRect fr
     DropTileStandIn(card);
     if (!MotionAllowed() || from.size.width < 20.0 || from.size.height < 20.0) { MorphStop(card); return; }
     MorphStart(card, from, MenuTileRadius(from.size), to, toR, NO);
-    // the rows come in after the shape, not with it
+    XCMorph *m = objc_getAssociatedObject(card, kMenuMorphKey);
+    m.rows = content;
+    [m apply];
+    // the rows swell out of the droplet with it
     CABasicAnimation *f = [CABasicAnimation animationWithKeyPath:@"opacity"];
     f.fromValue = @0.0; f.toValue = @1.0;
-    f.beginTime = CACurrentMediaTime() + 0.2; f.duration = 0.22;
+    f.beginTime = CACurrentMediaTime() + 0.05; f.duration = 0.2;
     f.fillMode = kCAFillModeBackwards;
     [content.layer addAnimation:f forKey:@"xc.menu.fade"];
 }
@@ -3724,10 +3795,21 @@ static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc) {
     objc_setAssociatedObject(mc, kMenuCloseTokenKey, @(token), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(mc, kMenuClosingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     CGFloat fromR = mc.layer.cornerRadius;
+    MorphStop(mc);   // an open still running would leave the list scaled in its picture
+    UIView *ghost = host == win ? nil : [content resizableSnapshotViewFromRect:CGRectOffset(mc.frame, -content.frame.origin.x, -content.frame.origin.y)
+                                                           afterScreenUpdates:NO withCapInsets:UIEdgeInsetsZero];
     if (host != win) { [mc removeFromSuperview]; [win addSubview:mc]; }
     mc.transform = CGAffineTransformIdentity;
     MorphStart(mc, cur, fromR, src, MenuTileRadius(src.size), YES);
     DropTileStandIn(mc);
+    if (ghost) {
+        ghost.userInteractionEnabled = NO;
+        ghost.frame = cur;
+        [win addSubview:ghost];
+        XCMorph *m = objc_getAssociatedObject(mc, kMenuMorphKey);
+        m.ghost = ghost;
+        [m apply];
+    }
     UIView *snap = objc_getAssociatedObject(content, kMenuSnapKey);
     if (snap) {   // the tile's glyph and label arrive with the shape
         snap.userInteractionEnabled = NO;
@@ -3989,12 +4071,15 @@ static void LayoutMenuContent(UIView *content) {
         needH = MAX(112.0, MIN(MIN(504.0, ws.height * 0.62), ceil(need)));
         Hc = MIN(H, needH);
     }
-    CGFloat dy = 0.0;
+    CGPoint moved = CGPointZero;   // how far the card is taken from where the stock layout has it
     if (!CGRectIsNull(src)) {
         oy = MAX(0.0, floor((H - Hc) * 0.5));
-        dy = floor(xcMenuTop(CGRectGetMinY(src), CGRectGetMaxY(src), Hc, ws.height)) - (pwY + oy);
-        MenuShift(content, ws, dy);
-        if (!objc_getAssociatedObject(content, kMenuShiftKey)) dy = 0.0;
+        CGFloat cardX = right ? CGRectGetMaxX(src) + 3.0 - cardW : CGRectGetMinX(src) - 3.0;
+        cardX = MAX(8.0, MIN(ws.width - 8.0 - cardW, floor(cardX)));
+        CGFloat cardY = floor(xcMenuTop(CGRectGetMinY(src), CGRectGetMaxY(src), Hc, ws.height));
+        CGPoint origin = CGPointMake(cardX - x0, cardY - oy);
+        MenuPlace(content, ws, origin);
+        moved = CGPointMake(origin.x - pwX, origin.y - pwY);
     }
     CGFloat footerY = footer ? oy + Hc - footerH - bottomPad : oy + Hc - bottomPad;
     for (UIView *t in thin) {
@@ -4153,7 +4238,7 @@ static void LayoutMenuContent(UIView *content) {
         NSArray *sib = panel.subviews;
         if (mc.superview != panel || [sib indexOfObject:mc] > [sib indexOfObject:content]) [panel insertSubview:mc belowSubview:content];
         if (!CGRectEqualToRect(mc.frame, cr)) mc.frame = cr;
-        objc_setAssociatedObject(mc, kMenuShownKey, [NSValue valueWithCGRect:CGRectOffset(cr, pwX, pwY + dy)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(mc, kMenuShownKey, [NSValue valueWithCGRect:CGRectOffset(cr, pwX + moved.x, pwY + moved.y)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         mc.layer.cornerCurve = (gContinuous ? kCACornerCurveContinuous : kCACornerCurveCircular);
         mc.layer.cornerRadius = r;
         XCGlassView *g = nil;
@@ -4248,6 +4333,7 @@ static void LayoutMenuContent(UIView *content) {
         if (!objc_getAssociatedObject(content, kMenuOpenKey)) {
             objc_setAssociatedObject(content, kMenuOpenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             WatchMenuCard(content);
+            MenuPlaceHold(content);
             HoldPageStill(panel);
             __weak UIView *wc = content, *wp = panel;
             for (NSNumber *d in @[@0.0, @0.06, @0.2, @0.45, @0.9, @1.5]) {
@@ -4261,7 +4347,7 @@ static void LayoutMenuContent(UIView *content) {
             BOOL srcUsable = !CGRectIsNull(src) && src.size.width >= 20.0 && src.size.height >= 20.0 &&
                              src.size.width < ws.width - 12.0 && (fabs(src.origin.x) > 0.5 || fabs(src.origin.y) > 0.5);
             if (srcUsable)
-                AnimateMenuCardOpen(mc, content, CGRectMake(src.origin.x - pwX, src.origin.y - pwY - dy, src.size.width, src.size.height), cr, r);
+                AnimateMenuCardOpen(mc, content, [panel convertRect:src fromView:nil], cr, r);
         } else {
             [(XCMorph *)objc_getAssociatedObject(mc, kMenuMorphKey) apply];
         }
