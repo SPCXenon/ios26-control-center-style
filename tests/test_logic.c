@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "../common/LGLogic.h"
+#include "../common/XCMorph.h"
 
 static int failures;
 
@@ -43,6 +44,22 @@ int main(void) {
     expectInt("7 starts", lgCrashLoopLevel(7), 1);
     expectInt("8 starts", lgCrashLoopLevel(8), 2);
     expectInt("100 starts", lgCrashLoopLevel(100), 2);
+
+    // The list card's morph: starts on the tile, ends on the card, never rounder than a capsule.
+    XCShape tile = { 94, 312, 142, 64, 32 }, card = { 140, 400, 242, 300, 34 };
+    for (int closing = 0; closing < 2; closing++) {
+        XCShape a = closing ? card : tile, b = closing ? tile : card;
+        expectClose("morph start w", xcMorphAt(a, b, 0.0, closing).w, a.w, 1e-9);
+        expectClose("morph end w", xcMorphAt(a, b, 1.0, closing).w, b.w, 1e-9);
+        expectClose("morph end h", xcMorphAt(a, b, 1.0, closing).h, b.h, 1e-9);
+        for (int i = 0; i <= 100; i++) {
+            XCShape m = xcMorphAt(a, b, i / 100.0, closing);
+            expectInt("morph radius capped", m.r <= (m.w < m.h ? m.w : m.h) / 2.0 + 1e-9, 1);
+        }
+    }
+    expectClose("menu below its tile top", xcMenuTop(200, 264, 200, 812), 192, 1e-9);
+    expectClose("menu grows upwards", xcMenuTop(600, 664, 300, 812), 393, 1e-9);
+    expectClose("menu stays on screen", xcMenuTop(100, 164, 760, 812), 50, 1e-9);
 
     if (failures) {
         fprintf(stderr, "logic: %d check(s) failed\n", failures);
