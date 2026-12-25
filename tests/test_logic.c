@@ -46,7 +46,7 @@ int main(void) {
     expectInt("100 starts", lgCrashLoopLevel(100), 2);
 
     // The list card's morph: starts on the tile, ends on the card, never rounder than a capsule.
-    XCShape tile = { 94, 312, 142, 64, 32 }, card = { 140, 400, 242, 300, 34 };
+    XCShape tile = { 94, 312, 142, 64, 32, 0 }, card = { 140, 400, 242, 300, 34, 0 };
     for (int closing = 0; closing < 2; closing++) {
         XCShape a = closing ? card : tile, b = closing ? tile : card;
         expectClose("morph start w", xcMorphAt(a, b, 0.0, closing).w, a.w, 1e-9);
