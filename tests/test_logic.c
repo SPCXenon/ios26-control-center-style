@@ -57,6 +57,24 @@ int main(void) {
             expectInt("morph radius capped", m.r <= (m.w < m.h ? m.w : m.h) / 2.0 + 1e-9, 1);
         }
     }
+    {
+        static double pts[XC_GOO_POINTS * 2];
+        int lens[XC_GOO_LOOPS];
+        XCShape a = { 100, 100, 100, 100, 50 }, far = { 300, 100, 40, 40, 20 }, near = { 172, 100, 40, 40, 20 };
+        expectInt("goo far apart is two pieces", xcGooOutline(a, far, 20, pts, lens), 2);
+        expectInt("goo apart without blend", xcGooOutline(a, near, 0, pts, lens), 2);
+        expectInt("goo joins when near", xcGooOutline(a, near, 30, pts, lens), 1);
+        expectInt("goo of one circle", xcGooOutline(a, a, 0, pts, lens), 1);
+        double area = 0;
+        for (int i = 0; i < lens[0]; i++) {
+            int j = (i + 1) % lens[0];
+            area += pts[i * 2] * pts[j * 2 + 1] - pts[j * 2] * pts[i * 2 + 1];
+        }
+        expectClose("goo circle area", fabs(area) / 2.0, 7854.0, 80.0);
+        XCShape tail; double k;
+        expectInt("no neck once open", xcGooAt(near, a, a, 1.0, 0, &tail, &k), 0);
+        expectInt("neck while opening", xcGooAt(near, a, a, 0.3, 0, &tail, &k), 1);
+    }
     expectClose("menu below its tile top", xcMenuTop(200, 264, 200, 812), 192, 1e-9);
     expectClose("menu grows upwards", xcMenuTop(600, 664, 300, 812), 393, 1e-9);
     expectClose("menu stays on screen", xcMenuTop(100, 164, 760, 812), 50, 1e-9);

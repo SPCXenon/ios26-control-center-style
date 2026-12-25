@@ -3689,6 +3689,66 @@ static void MenuCardShape(XCMenuCardView *mc, CGRect f, CGFloat r) {
     [CATransaction commit];
 }
 
+static const void *kMenuGooKey = &kMenuGooKey;   // on the card: its outline { mask, rim } while it is liquid
+
+// the card's own rounded rims would cut across a liquid outline
+static void MenuCardEdges(XCMenuCardView *mc, BOOL on) {
+    CALayer *e = objc_getAssociatedObject(mc, kEdgesKey);
+    if (e) e.opacity = on ? 0.35 : 0.0;
+    const void *soft[] = { kSheenKey, kHotTLKey, kHotBRKey, kStreakKey };
+    for (size_t i = 0; i < 4; i++) { CALayer *l = objc_getAssociatedObject(mc, soft[i]); if (l) l.opacity = on ? 0.3 : 0.0; }
+}
+
+static void MenuGooEnd(XCMenuCardView *mc) {
+    NSArray<CAShapeLayer *> *g = objc_getAssociatedObject(mc, kMenuGooKey);
+    if (!g) return;
+    mc.layer.mask = nil;
+    [g[1] removeFromSuperlayer];
+    objc_setAssociatedObject(mc, kMenuGooKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    MenuCardEdges(mc, YES);
+}
+
+// The card as one surface with the piece still on its tile: the view covers both, cut to their outline.
+static BOOL MenuGooShape(XCMenuCardView *mc, XCShape card, XCShape tail, double k) {
+    static double pts[XC_GOO_POINTS * 2];
+    int lens[XC_GOO_LOOPS];
+    int loops = xcGooOutline(card, tail, k, pts, lens), total = 0;
+    for (int i = 0; i < loops; i++) total += lens[i];
+    if (!total) return NO;
+    CGFloat x0 = pts[0], y0 = pts[1], x1 = x0, y1 = y0;
+    for (int i = 1; i < total; i++) {
+        x0 = MIN(x0, pts[i * 2]); x1 = MAX(x1, pts[i * 2]);
+        y0 = MIN(y0, pts[i * 2 + 1]); y1 = MAX(y1, pts[i * 2 + 1]);
+    }
+    CGMutablePathRef path = CGPathCreateMutable();
+    for (int l = 0, at = 0; l < loops; at += lens[l++])
+        for (int i = 0; i < lens[l]; i++) {
+            CGFloat x = pts[(at + i) * 2] - x0, y = pts[(at + i) * 2 + 1] - y0;
+            if (i) CGPathAddLineToPoint(path, NULL, x, y); else CGPathMoveToPoint(path, NULL, x, y);
+            if (i == lens[l] - 1) CGPathCloseSubpath(path);
+        }
+    MenuCardShape(mc, CGRectMake(x0, y0, x1 - x0, y1 - y0), 0.0);
+    NSArray<CAShapeLayer *> *g = objc_getAssociatedObject(mc, kMenuGooKey);
+    if (!g) {
+        CAShapeLayer *mask = [CAShapeLayer layer], *rim = [CAShapeLayer layer];
+        rim.fillColor = nil;
+        rim.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+        rim.lineWidth = 1.4;   // half of it is cut off by the mask
+        rim.zPosition = 10.0;
+        g = @[mask, rim];
+        objc_setAssociatedObject(mc, kMenuGooKey, g, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (CAShapeLayer *s in g) { s.frame = mc.bounds; s.path = path; }
+    mc.layer.mask = g[0];
+    if (g[1].superlayer != mc.layer) [mc.layer addSublayer:g[1]];
+    MenuCardEdges(mc, NO);
+    [CATransaction commit];
+    CGPathRelease(path);
+    return YES;
+}
+
 @interface XCMorph : NSObject
 @property (nonatomic, weak) XCMenuCardView *card;
 @property (nonatomic) XCShape from, to;
@@ -3720,7 +3780,13 @@ static void MorphStop(XCMenuCardView *card) {
     if (!card) return;
     double u = (CACurrentMediaTime() - self.began) / (self.closing ? XC_MORPH_CLOSE_TIME : XC_MORPH_OPEN_TIME);
     XCShape s = xcMorphAt(self.from, self.to, u, self.closing);
-    MenuCardShape(card, CGRectMake(s.x - s.w / 2.0, s.y - s.h / 2.0, s.w, s.h), s.r);
+    XCShape tail;
+    double k = 0.0;
+    double at = MAX(0.0, MIN(1.0, u));
+    if (!(xcGooAt(self.from, self.to, s, at, self.closing, &tail, &k) && MenuGooShape(card, s, tail, k))) {
+        MenuGooEnd(card);
+        MenuCardShape(card, CGRectMake(s.x - s.w / 2.0, s.y - s.h / 2.0, s.w, s.h), s.r);
+    }
     UIView *rows = self.rows;
     if (rows && self.to.w > 1.0 && self.to.h > 1.0) {
         CGFloat sx = MAX(0.35, MIN(1.04, s.w / self.to.w)), sy = MAX(0.35, MIN(1.04, s.h / self.to.h));
@@ -3766,15 +3832,34 @@ static void AnimateMenuCardOpen(XCMenuCardView *card, UIView *content, CGRect fr
     objc_setAssociatedObject(card, kMenuCloseTokenKey, @([objc_getAssociatedObject(card, kMenuCloseTokenKey) integerValue] + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(card, kMenuClosingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     DropTileStandIn(card);
+    MenuGooEnd(card);
     if (!MotionAllowed() || from.size.width < 20.0 || from.size.height < 20.0) { MorphStop(card); return; }
     MorphStart(card, from, MenuTileRadius(from.size), to, toR, NO);
     XCMorph *m = objc_getAssociatedObject(card, kMenuMorphKey);
+    UIView *snap = objc_getAssociatedObject(content, kMenuSnapKey);
+    NSValue *src = objc_getAssociatedObject(content, kMenuSrcKey);
+    if (snap && src && content.window) {
+        snap.userInteractionEnabled = NO;
+        snap.transform = CGAffineTransformIdentity;
+        snap.frame = src.CGRectValue;
+        snap.alpha = 0.0;
+        [content.window addSubview:snap];
+        CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        a.fromValue = @1.0; a.toValue = @0.0; a.duration = 0.16;
+        [snap.layer addAnimation:a forKey:@"xc.menu.lift"];
+        NSInteger token = [objc_getAssociatedObject(card, kMenuCloseTokenKey) integerValue];
+        __weak XCMenuCardView *wk = card;
+        __weak UIView *ws = snap;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (wk && [objc_getAssociatedObject(wk, kMenuCloseTokenKey) integerValue] == token) [ws removeFromSuperview];
+        });
+    }
     m.rows = content;
     [m apply];
     // the rows swell out of the droplet with it
     CABasicAnimation *f = [CABasicAnimation animationWithKeyPath:@"opacity"];
     f.fromValue = @0.0; f.toValue = @1.0;
-    f.beginTime = CACurrentMediaTime() + 0.05; f.duration = 0.2;
+    f.beginTime = CACurrentMediaTime() + 0.02; f.duration = 0.22;
     f.fillMode = kCAFillModeBackwards;
     [content.layer addAnimation:f forKey:@"xc.menu.fade"];
 }
@@ -3829,6 +3914,7 @@ static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc) {
         XCMenuCardView *m = wm;
         if (!m || [objc_getAssociatedObject(m, kMenuCloseTokenKey) integerValue] != token) return;   // opened again meanwhile
         MorphStop(m);
+        MenuGooEnd(m);
         DropTileStandIn(m);
         m.hidden = YES;
         objc_setAssociatedObject(m, kMenuClosingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
