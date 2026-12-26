@@ -10,6 +10,7 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#import <pthread.h>
 #import <notify.h>
 #import <objc/message.h>
 #include <unistd.h>
@@ -46,7 +47,6 @@ static CGFloat gSheen, gTint;  // top sheen alpha, extra fill tint alpha
 static CGFloat gGlass;         // raw slider value
 static CGFloat gMatAlpha;      // alpha of the system material views (blur) behind modules
 static CGFloat gEffTint;       // resulting fill tint alpha
-static CGFloat gRimMul;        // rim brightness multiplier (clearer glass = brighter edges)
 static CGFloat gInner, gHot;   // inner edge glow 0…1, corner highlight 0…0.3
 static CGFloat gReflect;       // reflectivity of the glass (specular rim, sheen, streak, highlights) 0…1
 static CGFloat gEdgeDark;      // iOS 27-style darkened edge 0…1
@@ -165,14 +165,13 @@ static void LoadPrefs(void) {
     gGlass         = (CGFloat)PrefDouble(@"glassTint", 0.55, 0.0, 1.0);
     gMatAlpha      = 0.28 + 0.58 * gGlass;
     gEffTint       = MIN(0.5, 0.02 + 0.12 * gGlass + gTint);
-    gRimMul        = 1.3 - 0.5 * gGlass;
     gReflect       = (CGFloat)PrefDouble(@"reflect", 0.6, 0.0, 1.0);
     gEdgeDark      = (CGFloat)PrefDouble(@"edgeDark", 0.30, 0.0, 1.0);
     gBgBlur        = (CGFloat)PrefDouble(@"bgBlur", 1.0, 0.0, 1.0);
     gBgDim         = (CGFloat)PrefDouble(@"bgDim", 0.65, 0.0, 0.9);
     // one chromatic dispersion control: the colour fringe on the rim here, the fringing at the refracting
     // edge in the glass renderer (backboardd reads the same key). The old rim-only key still seeds it.
-    gDebugDump     = PrefBool(@"debugDump", YES);   // on by default: a report is what a bug report needs
+    gDebugDump     = PrefBool(@"debugDump", NO);    // the same default the Settings switch shows
     gIsoDecor      = PrefBool(@"isoDecor", YES);
     gIsoGlass      = PrefBool(@"isoGlass", YES);
     gIsoBlur       = PrefBool(@"isoBlur", YES);
@@ -561,7 +560,6 @@ static const void *kSysCurveKey = &kSysCurveKey;   // cornerCurve the system had
 static const void *kSysBgKey    = &kSysBgKey;      // backgroundColor the system had
 static const void *kHookBusyKey = &kHookBusyKey;   // this view is already inside a style hook
 static const void *kKindKey     = &kKindKey;       // the CCKind this view was styled as
-static const void *kProfileKey  = &kProfileKey;    // the LGProfile chosen for it (diagnostics)
 static const void *kOnFillKey   = &kOnFillKey;     // on a system on-fill: its stock backgroundColor
 static const void *kSynthFillKey = &kSynthFillKey; // on a tile: our own fill view
 static NSHashTable<UIView *> *gTracked;       // weak; used to restyle after a prefs change
@@ -1728,6 +1726,9 @@ static void RestoreStock(UIView *v) {
     layer.borderWidth = 0.0;
     objc_setAssociatedObject(v, kLastRKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(v, kStyledKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // forget the saved stock values: once put back they must not overwrite what the system sets later
+    const void *saved[] = { kSysMasksKey, kSysRKey, kSysCurveKey, kSysBgKey };
+    for (size_t i = 0; i < 4; i++) objc_setAssociatedObject(v, saved[i], nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     SyncGlassIn(v, NO, 0.0, IsDarkUI(v), 0);
     SyncPanelGlass(v, 0.0, NO, NO);
     SyncOwnGlass(v, 0.0, NO, NO, YES);
@@ -2360,7 +2361,7 @@ static void ApplyStyle(UIView *v, CCKind kind) {
     PruneStrayGlass(v.window);
     if (!v.window) return;
     ApplyBackground(v);
-    if (kind == CCKindModuleFill) {
+    if (kind == CCKindModuleFill && gEnabled) {
         CGFloat gap = 0, rin = 0;
         if (EditOutlineGeometry(v, &gap, &rin)) {   // edit mode: the stock outline, concentric with the tile, nothing of ours on it
             RestoreStock(v);
@@ -2387,7 +2388,6 @@ static void ApplyStyle(UIView *v, CCKind kind) {
 
     double perfStart = PerfNowMS();
     LGProfile profile = LGProfileFor(v, kind, b);
-    objc_setAssociatedObject(v, kProfileKey, @(profile), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     // The page wrapper and the backdrop of an expanded module stay bare: the system's own material,
     // no rim and no glass of ours. Page 1's tiles are transiently page-sized on the first layout pass
@@ -2977,6 +2977,13 @@ static BOOL OnFillVisible(UIView *v, int depth) {
 
 // A toggle flips its label colour and fill after the touch, with no layout pass of ours in between.
 static void TouchRefresh(UIView *v) {
+    // a subclass hook that inherits the template's hook would ask twice for one lift of the finger
+    static __weak UIView *last;
+    static CFTimeInterval lastAt;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (v == last && now - lastAt < 0.01) return;
+    last = v;
+    lastAt = now;
     NSString *n = NSStringFromClass(v.class);
     if (![n isEqualToString:@"CCUIControlTemplateView"] && ![n isEqualToString:@"CCUIButtonModuleView"]) return;
     __weak UIView *weak = v;
@@ -3113,6 +3120,7 @@ static void MirrorToGlass(CALayer *layer, CAAnimation *anim) {
     if (!CGRectEqualToRect(gl.bounds, layer.bounds)) gl.bounds = layer.bounds;
     if (!CGPointEqualToPoint(gl.position, layer.position)) gl.position = layer.position;
     CAAnimation *cp = [anim copy];
+    cp.delegate = nil;                      // UIKit's bookkeeping belongs to the original only
     cp.removedOnCompletion = YES;           // never let a copied animation pin the glass at an old size
     cp.fillMode = kCAFillModeRemoved;
     // iOS 27: the glass shell trails the panel and settles slightly later
@@ -3140,8 +3148,10 @@ static void FollowSizeAnimation(CALayer *layer, CAAnimation *anim) {
         CALayer *l = objc_getAssociatedObject(dv, k[i]);
         if (![l isKindOfClass:CALayer.class] || l.hidden) continue;
         CASpringAnimation *c = [sa copy];
+        c.delegate = nil;
         [l addAnimation:c forKey:@"xc.decor.size"];
         CASpringAnimation *p = [sa copy];
+        p.delegate = nil;
         p.keyPath = @"position";
         p.fromValue = [NSValue valueWithCGPoint:CGPointMake(f.width / 2, f.height / 2)];
         p.toValue = [NSValue valueWithCGPoint:CGPointMake(t.width / 2, t.height / 2)];
@@ -3183,7 +3193,7 @@ static void (*orig_addAnimation)(CALayer *, SEL, CAAnimation *, NSString *);
 static void new_addAnimation(CALayer *self, SEL _cmd, CAAnimation *anim, NSString *key) {
     // CALayer is hooked process-wide, so every animation in SpringBoard lands here: get out with
     // two flag tests when there is nothing to retune (motion off, tweak off, or our own keys).
-    if (!gEnabled || (!MotionAllowed() && !gDebugDump) || [key hasPrefix:@"xc."]) {
+    if (!pthread_main_np() || !gEnabled || (!MotionAllowed() && !gDebugDump) || [key hasPrefix:@"xc."]) {   // UIKit is read below
         orig_addAnimation(self, _cmd, anim, key);
         return;
     }
@@ -3205,7 +3215,9 @@ static void new_addAnimation(CALayer *self, SEL _cmd, CAAnimation *anim, NSStrin
 // layout is changed in a subclass of that view made at run time (the controller still does its own work
 // first), so nothing depends on a controller class name.
 static const void *kMenuRowAnimKey = &kMenuRowAnimKey;
-static Class gMenuContentClass, gMenuContentSuper;
+static Class gMenuContentClass;
+static CFTimeInterval gMenuTouchAt;   // the latest touch in Control Center: one on the tile after a close is a new open
+static CGPoint gMenuTouchPoint;
 
 static void MenuLog(NSString *line) {
     static NSMutableString *acc;
@@ -3214,8 +3226,10 @@ static void MenuLog(NSString *line) {
     LGWriteDiagnostic(@"ios26ccstyle-menu-style.txt", acc);
 }
 
-static NSHashTable *gMenuStockHidden;   // stock tiles hidden for a card: put back on close
-static const void *kMenuFooterKey = &kMenuFooterKey;   // on the settings row: held visible while a card is open
+static const void *kMenuStockKey = &kMenuStockKey;   // on the content: stock tiles hidden for its card
+static const void *kMenuFadedKey = &kMenuFadedKey;   // on the content: panel view -> its opacity and touch flag before the card
+static const void *kMenuCloseSeqKey = &kMenuCloseSeqKey;   // on the content: a restore runs only for the latest close
+static const void *kMenuClosedAtKey = &kMenuClosedAtKey;
 static const void *kMenuSrcKey  = &kMenuSrcKey;    // on the card's content view: where the tile is (window coordinates)
 static const void *kMenuCardKey = &kMenuCardKey;   // on the card's content view: its XCMenuCardView
 static const void *kMenuOpenKey = &kMenuOpenKey;   // set while the card is up
@@ -3338,7 +3352,6 @@ static void DropTileStandIn(XCMenuCardView *mc) {
     objc_setAssociatedObject(mc, kMenuStandKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-static CFTimeInterval MenuMorphTime(void);
 static const void *kMenuClosingUntilKey = &kMenuClosingUntilKey;   // on the content: layouts are left alone until then
 static const void *kMenuClosingKey = &kMenuClosingKey;             // on the card: it is on its way back into the tile
 
@@ -3346,10 +3359,14 @@ static void CloseMenuCard(UIView *content) {
     if (!objc_getAssociatedObject(content, kMenuOpenKey)) return;
     objc_setAssociatedObject(content, kMenuOpenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     XCMenuCardView *mc = objc_getAssociatedObject(content, kMenuCardKey);
+    NSInteger seq = [objc_getAssociatedObject(content, kMenuCloseSeqKey) integerValue] + 1;
+    objc_setAssociatedObject(content, kMenuCloseSeqKey, @(seq), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(content, kMenuClosedAtKey, @(CACurrentMediaTime()), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     __weak UIView *wc = content;
     void (^restore)(void) = ^{
         UIView *c = wc;
         if (!c || objc_getAssociatedObject(c, kMenuOpenKey)) return;   // gone, or opened again meanwhile
+        if ([objc_getAssociatedObject(c, kMenuCloseSeqKey) integerValue] != seq) return;   // closed again since: that close restores
         [c.layer removeAnimationForKey:@"xc.menu.out"];
         MenuUnshift(c);
         NSHashTable *t = objc_getAssociatedObject(c, kMenuHiddenKey);
@@ -3364,10 +3381,17 @@ static void CloseMenuCard(UIView *content) {
             v.layer.opacity = 1.0;
             v.userInteractionEnabled = YES;
         }
-        if (gMenuStockHidden) {
-            for (UIView *v in gMenuStockHidden.allObjects) { v.hidden = NO; v.userInteractionEnabled = YES; }
-            [gMenuStockHidden removeAllObjects];
+        NSHashTable *stock = objc_getAssociatedObject(c, kMenuStockKey);
+        for (UIView *v in stock.allObjects) { v.hidden = NO; v.userInteractionEnabled = YES; }
+        [stock removeAllObjects];
+        NSMapTable<UIView *, NSArray *> *faded = objc_getAssociatedObject(c, kMenuFadedKey);
+        for (UIView *v in faded.keyEnumerator.allObjects) {
+            NSArray *was = [faded objectForKey:v];
+            [v.layer removeAnimationForKey:@"xc.menu.srcfade"];
+            v.layer.opacity = [was[0] floatValue];
+            v.userInteractionEnabled = [was[1] boolValue];
         }
+        [faded removeAllObjects];
         HideInnerGlass(panel, nil, NO, 0);
         if (panel) [gMenuPanels removeObject:panel];
         [panel setNeedsLayout];
@@ -3411,7 +3435,7 @@ static void new_item_setHidden(UIView *self, SEL _cmd, BOOL hidden) {
                 if (s != self && s.frame.origin.y > self.frame.origin.y) { lowest = NO; break; }
             }
             if (lowest && !self.hidden) {
-                objc_setAssociatedObject(self, kMenuFooterKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(content, kMenuShownFooterKey, self, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 return;   // the settings row stays up while the list is open
             }
         }
@@ -3476,17 +3500,18 @@ static void CheckMenuRows(UIView *content) {
 }
 @end
 
+static XCPageHold *gPageHold;
+
 static void HoldPageStill(UIView *panel) {
-    static XCPageHold *hold;
     if (!panel || !gPageShapes.count) return;
-    if (!hold) hold = [XCPageHold new];
-    hold.panel = panel;
-    hold.until = CACurrentMediaTime() + 1.0;
-    if (!hold.link) {
-        hold.link = [CADisplayLink displayLinkWithTarget:hold selector:@selector(tick)];
-        [hold.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    if (!gPageHold) gPageHold = [XCPageHold new];
+    gPageHold.panel = panel;
+    gPageHold.until = CACurrentMediaTime() + 1.0;
+    if (!gPageHold.link) {
+        gPageHold.link = [CADisplayLink displayLinkWithTarget:gPageHold selector:@selector(tick)];
+        [gPageHold.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     }
-    [hold tick];
+    [gPageHold tick];
 }
 
 // The stock close does not always lay the content out again: watch for it going away.
@@ -3529,7 +3554,7 @@ static void RestorePageAlphas(UIView *panel) {
     if (!gPageAlphas) return;
     for (UIView *s in gPageAlphas.keyEnumerator.allObjects) {
         if (!s.window) continue;
-        CALayer *pl = s.layer.presentationLayer;
+        CALayer *pl = s.layer.animationKeys.count ? s.layer.presentationLayer : nil;   // without one it equals the model
         BOOL gone = s.hidden && strncmp(class_getName(object_getClass(s)), "CCUI", 4) == 0;   // a tile or page the stock menu hid
         BOOL faded = gone || s.alpha < 0.99 || s.layer.opacity < 0.99 || (pl && pl.opacity < 0.99);
         if (!faded) continue;
@@ -3562,48 +3587,6 @@ static CGFloat MenuWantHeight(id vc) {
 // The controller's class stays what it is: a subclass made at run time has no bundle of its own, and the
 // status line ("On", "Not Connected") looks its text up in the bundle of its class, which then came back as the
 // raw key. The two methods are replaced on the class itself and the old ones are kept to call.
-static NSMutableDictionary<NSString *, NSValue *> *gVCOrig;
-
-static IMP VCOrigIMP(id self, SEL cmd) {
-    for (Class c = object_getClass(self); c; c = class_getSuperclass(c)) {
-        NSValue *v = gVCOrig[[NSString stringWithFormat:@"%p|%s", (void *)c, sel_getName(cmd)]];
-        if (v) return (IMP)v.pointerValue;
-    }
-    return NULL;
-}
-
-static void xcvc_setPCS(UIViewController *self, SEL _cmd, CGSize sz) {
-    CGFloat want = MenuWantHeight(self);
-    if (want > 0.0 && sz.height > 100.0) sz.height = want;
-    IMP o = VCOrigIMP(self, _cmd);
-    if (o) ((void (*)(id, SEL, CGSize))o)(self, _cmd, sz);
-}
-
-static CGFloat xcvc_expandedH(UIViewController *self, SEL _cmd) {
-    IMP o = VCOrigIMP(self, _cmd);
-    CGFloat h = o ? ((CGFloat (*)(id, SEL))o)(self, _cmd) : 0.0;
-    CGFloat want = MenuWantHeight(self);
-    return want > 0.0 ? want : h;
-}
-
-// the rows of the reference list are about 58 pt, the stock ones 44
-static CGFloat xcvc_rowH(UIViewController *self, SEL _cmd) {
-    IMP o = VCOrigIMP(self, _cmd);
-    CGFloat h = o ? ((CGFloat (*)(id, SEL))o)(self, _cmd) : 44.0;
-    return MenuWantHeight(self) > 0.0 ? 58.0 : h;
-}
-
-// The stock close begins here: the card starts back into its tile with it, not after the stock card is gone.
-static void xcvc_willTransition(UIViewController *self, SEL _cmd, BOOL expanded) {
-    IMP o = VCOrigIMP(self, _cmd);
-    if (o) ((void (*)(id, SEL, BOOL))o)(self, _cmd, expanded);
-    if (!expanded && self.isViewLoaded) {
-        if (objc_getAssociatedObject(self.view, kMenuOpenKey)) HoldPageStill(self.view.superview);   // before this frame is drawn
-        __weak UIView *wv = self.view;
-        dispatch_async(dispatch_get_main_queue(), ^{ UIView *v = wv; if (v) CloseMenuCard(v); });
-    }
-}
-
 static UIViewController *MenuController(UIView *content) {
     for (UIResponder *r = content.nextResponder; r; r = r.nextResponder)
         if ([r isKindOfClass:UIViewController.class]) return (UIViewController *)r;
@@ -3634,29 +3617,60 @@ static void LogMenuController(UIViewController *vc) {
     LGWriteDiagnostic(@"ios26ccstyle-menu-vc.txt", x);
 }
 
+// Each hook is a block that holds the original it replaced. One shared function looking the original up from
+// the object's class called itself for ever when a class and its superclass were both adopted.
+static void HookMethod(Class c, const char *name, id (^make)(IMP orig)) {
+    static NSMutableSet<NSValue *> *ours;
+    if (!ours) ours = [NSMutableSet set];
+    SEL sel = sel_registerName(name);
+    Method m = class_getInstanceMethod(c, sel);
+    if (!m) return;
+    IMP orig = method_getImplementation(m);
+    if ([ours containsObject:[NSValue valueWithPointer:(void *)orig]]) return;   // inherited from an adopted class
+    IMP hook = imp_implementationWithBlock(make(orig));
+    [ours addObject:[NSValue valueWithPointer:(void *)hook]];
+    class_replaceMethod(c, sel, hook, method_getTypeEncoding(m));
+}
+
 static void AdoptMenuController(UIViewController *vc) {
     Class c = object_getClass(vc);
     if (c != [vc class]) return;   // observed (KVO) class: leave it alone
-    if (!gVCOrig) gVCOrig = [NSMutableDictionary dictionary];
-    NSString *mark = [NSString stringWithFormat:@"%p|adopted", (void *)c];
-    if (gVCOrig[mark]) return;
-    gVCOrig[mark] = [NSValue valueWithPointer:NULL];
-    struct { const char *sel; IMP imp; } list[4] = {
-        { "setPreferredContentSize:", (IMP)xcvc_setPCS },
-        { "preferredExpandedContentHeight", (IMP)xcvc_expandedH },
-        { "_defaultMenuItemHeight", (IMP)xcvc_rowH },
-        { "willTransitionToExpandedContentMode:", (IMP)xcvc_willTransition },
-    };
-    for (int i = 0; i < 4; i++) {
-        SEL sel = sel_registerName(list[i].sel);
-        Method m = class_getInstanceMethod(c, sel);
-        if (!m) continue;
-        // Inherited from a superclass that is already adopted: its entry is found by the walk in
-        // VCOrigIMP. Saving our own hook as the "original" would make the hook call itself.
-        if (method_getImplementation(m) == list[i].imp) continue;
-        gVCOrig[[NSString stringWithFormat:@"%p|%s", (void *)c, list[i].sel]] = [NSValue valueWithPointer:(void *)method_getImplementation(m)];
-        class_replaceMethod(c, sel, list[i].imp, method_getTypeEncoding(m));
-    }
+    static NSMutableSet *adopted;
+    if (!adopted) adopted = [NSMutableSet set];
+    if ([adopted containsObject:c]) return;
+    [adopted addObject:c];
+    HookMethod(c, "setPreferredContentSize:", ^id(IMP orig) {
+        return ^(UIViewController *self, CGSize sz) {
+            CGFloat want = MenuWantHeight(self);
+            if (want > 0.0 && sz.height > 100.0) sz.height = want;
+            ((void (*)(id, SEL, CGSize))orig)(self, sel_registerName("setPreferredContentSize:"), sz);
+        };
+    });
+    HookMethod(c, "preferredExpandedContentHeight", ^id(IMP orig) {
+        return ^CGFloat(UIViewController *self) {
+            CGFloat h = ((CGFloat (*)(id, SEL))orig)(self, sel_registerName("preferredExpandedContentHeight"));
+            CGFloat want = MenuWantHeight(self);
+            return want > 0.0 ? want : h;
+        };
+    });
+    // the rows of the reference list are about 58 pt, the stock ones 44
+    HookMethod(c, "_defaultMenuItemHeight", ^id(IMP orig) {
+        return ^CGFloat(UIViewController *self) {
+            CGFloat h = ((CGFloat (*)(id, SEL))orig)(self, sel_registerName("_defaultMenuItemHeight"));
+            return MenuWantHeight(self) > 0.0 ? 58.0 : h;
+        };
+    });
+    // The stock close begins here: the card starts back into its tile with it, not after the stock card is gone.
+    HookMethod(c, "willTransitionToExpandedContentMode:", ^id(IMP orig) {
+        return ^(UIViewController *self, BOOL expanded) {
+            ((void (*)(id, SEL, BOOL))orig)(self, sel_registerName("willTransitionToExpandedContentMode:"), expanded);
+            if (!expanded && self.isViewLoaded) {
+                if (objc_getAssociatedObject(self.view, kMenuOpenKey)) HoldPageStill(self.view.superview);   // before this frame is drawn
+                __weak UIView *wv = self.view;
+                dispatch_async(dispatch_get_main_queue(), ^{ UIView *v = wv; if (v) CloseMenuCard(v); });
+            }
+        };
+    });
 }
 
 static const void *kMenuCloseTokenKey = &kMenuCloseTokenKey;   // on the card: bumped by every close and open
@@ -3664,10 +3678,7 @@ static const void *kMenuCloseTokenKey = &kMenuCloseTokenKey;   // on the card: b
 // The card's morph is run frame by frame on the real geometry (box, corner, glass radius, rim), so every
 // layer of it has the same shape in every frame. Core Animation on the outer layer alone left the glass and
 // the rim masks at their final size: a second outline, and a lens when the corner passed half the height.
-static CFTimeInterval MenuMorphTime(void) { return XC_MORPH_CLOSE_TIME; }
-static CFTimeInterval MenuOpenTime(void) { return XC_MORPH_OPEN_TIME; }
-
-static void MenuCardShape(XCMenuCardView *mc, CGRect f, CGFloat r) {
+static void MenuCardShape(XCMenuCardView *mc, CGRect f, CGFloat r, BOOL decor) {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     mc.frame = f;
@@ -3683,9 +3694,11 @@ static void MenuCardShape(XCMenuCardView *mc, CGRect f, CGFloat r) {
         g.glassRadius = r;
         [g attachFilter];
     }
-    ApplyDecor(mc, mc.bounds, r);
-    CALayer *e = objc_getAssociatedObject(mc, kEdgesKey);
-    if (e) e.opacity = 0.35;   // reference: a hairline, not a bevel
+    if (decor) {
+        ApplyDecor(mc, mc.bounds, r);
+        CALayer *e = objc_getAssociatedObject(mc, kEdgesKey);
+        if (e) e.opacity = 0.35;   // reference: a hairline, not a bevel
+    }
     [CATransaction commit];
 }
 
@@ -3713,7 +3726,7 @@ static void MenuBlobShape(XCMenuCardView *mc, XCShape s) {
     double rx, ry;
     xcCorner(s, &rx, &ry);
     // the smaller radius as the view's own corner: it lies outside the outline, and the glass follows it
-    MenuCardShape(mc, CGRectMake(s.x - s.w / 2.0, s.y - s.h / 2.0, s.w, s.h), MIN(rx, ry));
+    MenuCardShape(mc, CGRectMake(s.x - s.w / 2.0, s.y - s.h / 2.0, s.w, s.h), MIN(rx, ry), NO);
     NSArray<CAShapeLayer *> *g = objc_getAssociatedObject(mc, kMenuBlobKey);
     if (!g) {
         CAShapeLayer *mask = [CAShapeLayer layer], *rim = [CAShapeLayer layer];
@@ -3790,7 +3803,7 @@ static void MorphStop(XCMenuCardView *card) {
         MenuBlobShape(card, s);
     } else {
         MenuBlobEnd(card);
-        MenuCardShape(card, CGRectMake(s.x - s.w / 2.0, s.y - s.h / 2.0, s.w, s.h), s.r);
+        MenuCardShape(card, CGRectMake(s.x - s.w / 2.0, s.y - s.h / 2.0, s.w, s.h), s.r, YES);
     }
     UIView *rows = self.rows;
     if (rows && self.to.w > 1.0 && self.to.h > 1.0) {
@@ -3910,7 +3923,7 @@ static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc) {
         objc_setAssociatedObject(mc, kMenuStandKey, snap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"opacity"];
         a.fromValue = @0.0; a.toValue = @1.0;
-        a.beginTime = CACurrentMediaTime() + MenuMorphTime() * 0.55; a.duration = MenuMorphTime() * 0.45;
+        a.beginTime = CACurrentMediaTime() + XC_MORPH_CLOSE_TIME * 0.55; a.duration = XC_MORPH_CLOSE_TIME * 0.45;
         a.fillMode = kCAFillModeBackwards;
         [snap.layer addAnimation:a forKey:@"xc.menu.snap"];
     }
@@ -4081,7 +4094,12 @@ static void LayoutMenuContent(UIView *content) {
     }
     {   // the card is on its way back into its tile: the stock close shrinking the content is not a new open
         NSNumber *until = objc_getAssociatedObject(content, kMenuClosingUntilKey);
-        if (until && CACurrentMediaTime() < until.doubleValue) return;
+        if (until && CACurrentMediaTime() < until.doubleValue) {
+            NSValue *tile = objc_getAssociatedObject(content, kMenuSrcKey);
+            BOOL again = tile && gMenuTouchAt > [objc_getAssociatedObject(content, kMenuClosedAtKey) doubleValue] &&
+                         CGRectContainsPoint(tile.CGRectValue, gMenuTouchPoint);
+            if (!again) return;
+        }
     }
 
     // the card: narrower than the stock one, on the side of the tile it comes out of
@@ -4350,12 +4368,7 @@ static void LayoutMenuContent(UIView *content) {
             XCMorph *m = objc_getAssociatedObject(mc, kMenuMorphKey);
             if (m && !m.closing) { m.to = ShapeOf(cr, r); }
         }
-        {   // the reference menu has a quiet edge: a soft hairline, no streak or glints
-            CALayer *e = objc_getAssociatedObject(mc, kEdgesKey);
-            if (e) e.opacity = 0.35;   // reference: a hairline, not a bevel
-            const void *soft[] = { kSheenKey, kHotTLKey, kHotBRKey, kStreakKey };
-            for (size_t i = 0; i < 4; i++) { CALayer *l = objc_getAssociatedObject(mc, soft[i]); if (l) l.opacity = 0.3; }
-        }
+        MenuCardEdges(mc, YES);   // the reference menu has a quiet edge: a soft hairline, no streak or glints
         {   // any other clipping view the size of the card takes the card's corner (radius and curve): two
             // different corners one over the other read as a second outline at the bottom of the card
             UIView *cardRoot = panel.superview.superview ?: panel.superview ?: panel;
@@ -4401,20 +4414,28 @@ static void LayoutMenuContent(UIView *content) {
             // opacity still leaves it compositing under the card as a bright surface; hide it, and
             // every one of its descendants, while the card is up.
             if ([NSStringFromClass(t.class) isEqualToString:@"CCUIControlTemplateView"]) {
-                if (!t.hidden) { t.hidden = YES; if (!gMenuStockHidden) gMenuStockHidden = [NSHashTable weakObjectsHashTable]; [gMenuStockHidden addObject:t]; }
+                if (!t.hidden) {
+                    t.hidden = YES;
+                    NSHashTable *stock = objc_getAssociatedObject(content, kMenuStockKey);
+                    if (!stock) { stock = [NSHashTable weakObjectsHashTable]; objc_setAssociatedObject(content, kMenuStockKey, stock, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+                    [stock addObject:t];
+                }
                 t.userInteractionEnabled = NO;
                 continue;
             }
             // Cut to zero this is a hole in the page for the length of the spring, and the card then
             // reads as a second object laid over it. Fade it out as the card grows instead, so at the
             // midpoint there is one surface, not a card over a gap.
+            NSMapTable *faded = objc_getAssociatedObject(content, kMenuFadedKey);
+            if (!faded) { faded = [NSMapTable weakToStrongObjectsMapTable]; objc_setAssociatedObject(content, kMenuFadedKey, faded, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+            if (![faded objectForKey:t]) [faded setObject:@[@(t.layer.opacity), @(t.userInteractionEnabled)] forKey:t];
             if (MotionAllowed()) {
                 CGFloat from = t.layer.opacity;
                 CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
                 fade.fromValue = @(from);
                 fade.toValue = @0.0;
-                fade.beginTime = CACurrentMediaTime() + MenuOpenTime() * 0.2;
-                fade.duration = MAX(0.05, MenuOpenTime() * 0.6);
+                fade.beginTime = CACurrentMediaTime() + XC_MORPH_OPEN_TIME * 0.2;
+                fade.duration = MAX(0.05, XC_MORPH_OPEN_TIME * 0.6);
                 fade.fillMode = kCAFillModeBackwards;
                 [t.layer addAnimation:fade forKey:@"xc.menu.srcfade"];
             }
@@ -4423,6 +4444,10 @@ static void LayoutMenuContent(UIView *content) {
         }
         if (!objc_getAssociatedObject(content, kMenuOpenKey)) {
             objc_setAssociatedObject(content, kMenuOpenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            // whatever an unfinished close left: the list held invisible, the card cut to its tile
+            [content.layer removeAnimationForKey:@"xc.menu.out"];
+            objc_setAssociatedObject(content, kMenuClosingUntilKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (mc) { MorphStop(mc); MenuBlobEnd(mc); objc_setAssociatedObject(mc, kMenuClosingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
             WatchMenuCard(content);
             MenuPlaceHold(content);
             HoldPageStill(panel);
@@ -4457,6 +4482,9 @@ static void MenuNoteTouch(UIWindow *w, UIEvent *e) {
         for (UIView *a = t.view; a && up < 14; a = a.superview, up++)
             if (strncmp(class_getName(object_getClass(a)), "CCUI", 4) == 0) { inCC = YES; break; }
         if (!inCC) return;
+        gMenuTouchAt = CACurrentMediaTime();
+        gMenuTouchPoint = [t locationInView:nil];
+        gPageHold.until = 0;   // a finger moves the pages again
         int depth = 0;
         for (UIView *a = t.view; a && depth < 10; a = a.superview, depth++) {
             for (UIView *s in a.subviews) {
@@ -4597,14 +4625,13 @@ static void MenuRowTouch(UIWindow *w, UIEvent *e) {
 }
 
 static void menuContentLayout(UIView *self, SEL _cmd) {
-    ((void (*)(UIView *, SEL))class_getMethodImplementation(gMenuContentSuper, _cmd))(self, _cmd);
+    ((void (*)(UIView *, SEL))class_getMethodImplementation(UIView.class, _cmd))(self, _cmd);
     LayoutMenuContent(self);
 }
 
 static void AdoptMenuContent(UIView *content) {
-    if (!content || [content class] != UIView.class) return;   // a KVO'd or already swapped class is left alone
+    if (!content || object_getClass(content) != UIView.class) return;   // a KVO'd or already swapped class is left alone
     if (!gMenuContentClass) {
-        gMenuContentSuper = UIView.class;
         Class c = objc_allocateClassPair(UIView.class, "XCMenuContentView", 0);
         if (!c) return;
         class_addMethod(c, @selector(layoutSubviews), (IMP)menuContentLayout, "v@:");
@@ -5205,6 +5232,7 @@ static void PrefsChanged(CFNotificationCenterRef center, void *observer, CFStrin
                          const void *object, CFDictionaryRef userInfo) {
     dispatch_async(dispatch_get_main_queue(), ^{
         LoadPrefs();
+        if (!MotionAllowed()) ResetPages();   // nothing else brings a half-faded page back
         if (!gEnabled) {
             // Off: put every view we styled back the way the system had it, even if it never lays
             // out again (an expanded module that stays on screen, say).
@@ -5252,6 +5280,8 @@ static void PruneOldLogs(void) {
         // An active crash-loop lockout and the launch breadcrumb must survive: both are what a boot
         // that never came up leaves behind to be read.
         if ([n containsString:@"guard"] || [n containsString:@"crashloop"] || [n containsString:@"launch"]) continue;
+        // the renderer's state markers are as old as backboardd's last start, and still in force
+        if ([n containsString:@"ready"] || [n containsString:@"inrender"] || [n containsString:@"renderfail"]) continue;
         NSString *path = [dir stringByAppendingPathComponent:n];
         NSDate *m = [fm attributesOfItemAtPath:path error:nil].fileModificationDate;
         if (m && m.timeIntervalSince1970 < prev) [fm removeItemAtPath:path error:nil];
@@ -5262,6 +5292,8 @@ static void PruneOldLogs(void) {
         for (NSString *n in [fm contentsOfDirectoryAtPath:legacy error:nil]) {
             if (![n hasPrefix:@"ios26ccstyle-"] && ![n hasPrefix:@"xenonglass-"]) continue;
             if ([n containsString:@"guard"] || [n containsString:@"crashloop"] || [n containsString:@"launch"]) continue;
+        // the renderer's state markers are as old as backboardd's last start, and still in force
+        if ([n containsString:@"ready"] || [n containsString:@"inrender"] || [n containsString:@"renderfail"]) continue;
             NSString *path = [legacy stringByAppendingPathComponent:n];
             NSDate *m = [fm attributesOfItemAtPath:path error:nil].fileModificationDate;
             if (m && m.timeIntervalSince1970 < prev) [fm removeItemAtPath:path error:nil];
@@ -5493,6 +5525,7 @@ static void IOS26CCStyleInit(void) {
                                                          usingBlock:^(__unused NSNotification *n) {
                 gReduceMotionAt = -1.0;   // the cached answer is stale by definition
                 LoadPrefs();
+                if (!MotionAllowed()) ResetPages();
                 RestyleTrackedGeom();
                 PerfFlush();
             }];

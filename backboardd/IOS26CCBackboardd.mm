@@ -1418,7 +1418,9 @@ static const LGHostParams *lgHostParamsForAtom(uint32_t atom, bool *dark) {
     auto route = g_radiusRoutes.find(atom);
     if (route != g_radiusRoutes.end()) {
         static thread_local LGHostParams routed;
+        os_unfair_lock_lock(&g_hostLock);
         routed = g_hostParams[route->second.host];
+        os_unfair_lock_unlock(&g_hostLock);
         routed.radiusRatio = route->second.radiusRatio;
         if (dark) *dark = route->second.dark;
         return &routed;
@@ -2165,8 +2167,9 @@ static bool lgInstallGaussianHooks(void *identityEntry, void *edgeInfoEntry,
             lgWriteGaussianIdentityState(identityFingerprint,
                                           kLGGaussianIdentityDisabled);
         }
-        lglog("hook: identity probe failed previously; disabling identity hook (fingerprint=%llx)",
+        lglog("hook: identity probe failed previously; no hooks, stock materials stay (fingerprint=%llx)",
               (unsigned long long)identityFingerprint);
+        return false;   // "ready" without a render hook would hide the stock material and draw nothing
     } else {
         g_skipGaussianIdentityHook = false;
     }
