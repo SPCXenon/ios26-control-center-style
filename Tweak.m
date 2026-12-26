@@ -4572,8 +4572,8 @@ static void MenuNoteTouch(UIWindow *w, UIEvent *e) {
                 while (tile.superview && fabs(tile.superview.bounds.size.width - s.bounds.size.width) < 2.0 &&
                        fabs(tile.superview.bounds.size.height - s.bounds.size.height) < 2.0) tile = tile.superview;
                 // while a list is up or on its way back the tile is blank: the picture taken before it stays
-                NSNumber *until = objc_getAssociatedObject(s, kMenuClosingUntilKey);
-                if (!objc_getAssociatedObject(s, kMenuOpenKey) && !(until && CACurrentMediaTime() < until.doubleValue))
+                NSNumber *closed = objc_getAssociatedObject(s, kMenuClosedAtKey);
+                if (!objc_getAssociatedObject(s, kMenuOpenKey) && !(closed && CACurrentMediaTime() - closed.doubleValue < kMenuHandoff + 0.1))
                     objc_setAssociatedObject(s, kMenuSnapKey, [tile snapshotViewAfterScreenUpdates:NO], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 if (!gPageAlphas) gPageAlphas = [NSMapTable weakToStrongObjectsMapTable];
                 if (!gPageShapes) gPageShapes = [NSMapTable weakToStrongObjectsMapTable];
