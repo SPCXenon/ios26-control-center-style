@@ -10,9 +10,15 @@
 typedef struct { double x, y, w, h, r, q; } XCShape;
 
 #define XC_MORPH_OPEN_TIME  0.46
-#define XC_MORPH_CLOSE_TIME 0.38
+#define XC_MORPH_CLOSE_TIME 0.42
 
 static inline double xcMix(double a, double b, double f) { return a + (b - a) * f; }
+
+// eased 0...1, clamped: the fades
+static inline double xcSmooth(double f) {
+    f = fmax(0.0, fmin(1.0, f));
+    return f * f * (3.0 - 2.0 * f);
+}
 
 // the elliptical corner a shape is drawn with
 static inline void xcCorner(XCShape s, double *rx, double *ry) {
@@ -33,7 +39,7 @@ static inline XCShape xcMorphAt(XCShape a, XCShape b, double u, int closing) {
     XCShape k[MAXK];
     double t[MAXK];
     int n = 0;
-    a.q = 0.0; b.q = 0.0;
+    b.q = 0.0;   // `a` keeps its roundness: an interrupted morph starts from where it was
     t[n] = 0.0; k[n++] = a;
     if (!closing) {
         t[n] = 0.24; k[n++] = xcShape(a, b, 0.06, 0.04, 0.22, 0.75);   // rounding off on the tile

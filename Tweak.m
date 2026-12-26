@@ -1158,6 +1158,7 @@ static BOOL gGlassObserverSet;
 @property (nonatomic) BOOL glassDark;
 - (void)attachFilter;
 - (void)reloadFilter;
+@property (nonatomic) BOOL holdScale;   // a morphing card: the backdrop is not reallocated every frame
 @end
 
 @implementation XCGlassView {
@@ -1203,7 +1204,7 @@ static BOOL gGlassObserverSet;
         }
         CGFloat scale = sqrt(8000.0 / MAX(1.0, sz.width * sz.height));
         scale = MIN(0.75, MAX(0.25, scale));
-        if (fabs(scale - _appliedScale) > 0.02) {
+        if (fabs(scale - _appliedScale) > 0.02 && !(self.holdScale && _appliedScale > 0.0)) {
             [layer setValue:@(scale) forKey:@"scale"];
             _appliedScale = scale;
         }
@@ -3692,6 +3693,7 @@ static void MenuCardShape(XCMenuCardView *mc, CGRect f, CGFloat r, BOOL decor) {
         g.layer.cornerCurve = mc.layer.cornerCurve;
         g.layer.cornerRadius = r;
         g.glassRadius = r;
+        g.holdScale = !decor;
         [g attachFilter];
     }
     if (decor) {
@@ -3771,6 +3773,10 @@ static void MenuQuietStock(UIView *v, int depth) {
 @property (nonatomic, strong) CADisplayLink *link;
 @property (nonatomic, weak) UIView *rows;        // opening: the list, scaled inside the shape
 @property (nonatomic, strong) UIView *ghost;     // closing: a picture of the list, going with the shape
+@property (nonatomic) CGFloat ghostFrom;         // closing: how visible the list was when the close began
+@property (nonatomic) XCShape now;               // the shape of the last frame: what an interruption starts from
+@property (nonatomic) double progress;
+- (void)apply;
 @end
 
 static const void *kMenuMorphKey = &kMenuMorphKey;
@@ -3789,11 +3795,15 @@ static void MorphStop(XCMenuCardView *card) {
 }
 
 @implementation XCMorph
-- (void)apply {
+- (void)apply { [self applyAt:CACurrentMediaTime()]; }
+- (void)applyAt:(CFTimeInterval)time {
     XCMenuCardView *card = self.card;
     if (!card) return;
-    double u = (CACurrentMediaTime() - self.began) / (self.closing ? XC_MORPH_CLOSE_TIME : XC_MORPH_OPEN_TIME);
+    double u = (time - self.began) / (self.closing ? XC_MORPH_CLOSE_TIME : XC_MORPH_OPEN_TIME);
+    self.progress = u = fmax(u, self.progress);   // a layout pass between two frames never steps back
     XCShape s = xcMorphAt(self.from, self.to, u, self.closing);
+    self.now = s;
+    if (self.closing) card.alpha = 1.0 - xcSmooth((u - 0.3) / 0.7);   // it dissolves into the tile
     if (self.rows) {   // opening
         MenuQuietStock(self.rows, 0);
         MenuQuietStock(card, 0);
@@ -3813,29 +3823,32 @@ static void MorphStop(XCMenuCardView *card) {
         rows.layer.sublayerTransform = CATransform3DConcat(CATransform3DMakeScale(sx, sy, 1.0), CATransform3DMakeTranslation(tx, ty, 0.0));
     }
     UIView *ghost = self.ghost;
-    if (ghost && self.from.w > 1.0 && self.from.h > 1.0) {
+    if (ghost && ghost.bounds.size.width > 1.0 && ghost.bounds.size.height > 1.0) {
         ghost.center = CGPointMake(s.x, s.y);
-        ghost.transform = CGAffineTransformMakeScale(s.w / self.from.w, s.h / self.from.h);
-        ghost.alpha = MAX(0.0, 1.0 - u / 0.45);
+        ghost.transform = CGAffineTransformMakeScale(s.w / ghost.bounds.size.width, s.h / ghost.bounds.size.height);
+        ghost.alpha = self.ghostFrom * (1.0 - xcSmooth(u / 0.7));
     }
 }
 - (void)tick:(CADisplayLink *)link {
     XCMenuCardView *card = self.card;
-    [self apply];
     if (!card) { [link invalidate]; return; }
-    if (CACurrentMediaTime() - self.began >= (self.closing ? XC_MORPH_CLOSE_TIME : XC_MORPH_OPEN_TIME)) MorphStop(card);
+    [self applyAt:link.targetTimestamp];   // the time this frame is shown, so the steps are even
+    if (self.progress >= 1.0) MorphStop(card);
 }
 @end
 
-static void MorphStart(XCMenuCardView *card, CGRect from, CGFloat fromR, CGRect to, CGFloat toR, BOOL closing) {
+static void MorphStart(XCMenuCardView *card, XCShape from, CGRect to, CGFloat toR, BOOL closing) {
     MorphStop(card);
     XCMorph *m = [XCMorph new];
     m.card = card;
-    m.from = ShapeOf(from, fromR);
+    m.from = from;
+    m.now = from;
+    m.ghostFrom = 1.0;
     m.to = ShapeOf(to, toR);
     m.closing = closing;
     m.began = CACurrentMediaTime();
     m.link = [CADisplayLink displayLinkWithTarget:m selector:@selector(tick:)];
+    if (@available(iOS 15.0, *)) m.link.preferredFrameRateRange = CAFrameRateRangeMake(60.0, 60.0, 60.0);
     [m.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     objc_setAssociatedObject(card, kMenuMorphKey, m, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [m apply];
@@ -3846,17 +3859,26 @@ static CGFloat MenuTileRadius(CGSize s) {
 }
 
 // The card grows out of the tile it opened from, and the list fades in once the shape is about there.
-static void AnimateMenuCardOpen(XCMenuCardView *card, UIView *content, CGRect from, CGRect to, CGFloat toR) {
+// `resume`: the shape a close still under way has reached (on screen), so a reopen carries on from there.
+static void AnimateMenuCardOpen(XCMenuCardView *card, UIView *content, CGRect from, CGRect to, CGFloat toR,
+                                const XCShape *resume, CGFloat resumeAlpha) {
     objc_setAssociatedObject(card, kMenuCloseTokenKey, @([objc_getAssociatedObject(card, kMenuCloseTokenKey) integerValue] + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(card, kMenuClosingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     DropTileStandIn(card);
     MenuBlobEnd(card);
     if (!MotionAllowed() || from.size.width < 20.0 || from.size.height < 20.0) { MorphStop(card); return; }
-    MorphStart(card, from, MenuTileRadius(from.size), to, toR, NO);
+    XCShape start = ShapeOf(from, MenuTileRadius(from.size));
+    NSValue *shown = objc_getAssociatedObject(card, kMenuShownKey);
+    if (resume && shown) {   // from screen to panel coordinates
+        start = *resume;
+        start.x += CGRectGetMidX(to) - CGRectGetMidX(shown.CGRectValue);
+        start.y += CGRectGetMidY(to) - CGRectGetMidY(shown.CGRectValue);
+    }
+    MorphStart(card, start, to, toR, NO);
     XCMorph *m = objc_getAssociatedObject(card, kMenuMorphKey);
     UIView *snap = objc_getAssociatedObject(content, kMenuSnapKey);
     NSValue *src = objc_getAssociatedObject(content, kMenuSrcKey);
-    if (snap && src && content.window) {
+    if (snap && src && content.window && !resume) {
         snap.userInteractionEnabled = NO;
         snap.transform = CGAffineTransformIdentity;
         snap.frame = src.CGRectValue;
@@ -3876,13 +3898,38 @@ static void AnimateMenuCardOpen(XCMenuCardView *card, UIView *content, CGRect fr
     [m apply];
     // the rows swell out of the droplet with it
     CABasicAnimation *f = [CABasicAnimation animationWithKeyPath:@"opacity"];
-    f.fromValue = @0.0; f.toValue = @1.0;
-    f.beginTime = CACurrentMediaTime() + 0.12; f.duration = 0.2;
+    f.fromValue = @(resume ? resumeAlpha : 0.0); f.toValue = @1.0;
+    f.beginTime = CACurrentMediaTime() + (resume ? 0.0 : 0.12); f.duration = 0.2;
     f.fillMode = kCAFillModeBackwards;
     [content.layer addAnimation:f forKey:@"xc.menu.fade"];
 }
 
-// The card goes back into the tile it came from, then it is hidden. It leaves the panel for the window first:
+// A picture of the list made of its own labels and icons. A snapshot lost the second lines, which are drawn
+// through a compositing filter, so they vanished the instant a close began.
+static void CopyRows(UIView *v, UIView *content, CGPoint origin, UIView *into, UIColor *ink, int depth) {
+    for (UIView *s in v.subviews) {
+        if (s.hidden || s.alpha < 0.05 || s.layer.opacity < 0.05) continue;
+        CGRect f = CGRectOffset([s convertRect:s.bounds toView:content], -origin.x, -origin.y);
+        if ([s isKindOfClass:UILabel.class]) {
+            UILabel *was = (UILabel *)s, *l = [[UILabel alloc] initWithFrame:f];
+            l.font = was.font;
+            l.text = was.text;
+            l.textAlignment = was.textAlignment;
+            l.textColor = [ink colorWithAlphaComponent:was.font.pointSize < 15.0 ? 0.5 : 1.0];
+            [into addSubview:l];
+        } else if ([s isKindOfClass:UIImageView.class] && ((UIImageView *)s).image) {
+            UIImageView *i = [[UIImageView alloc] initWithFrame:f];
+            i.image = ((UIImageView *)s).image;
+            i.tintColor = s.tintColor;
+            i.contentMode = s.contentMode;
+            [into addSubview:i];
+        } else if (depth < 8) {
+            CopyRows(s, content, origin, into, ink, depth + 1);
+        }
+    }
+}
+
+// The card goes back into the tile it came from, fading as it goes, then it is hidden. It leaves the panel for the window first:
 // the panel is itself being scaled and moved by the stock close, and would carry the card along.
 static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc) {
     NSValue *sv = objc_getAssociatedObject(content, kMenuSrcKey);
@@ -3897,20 +3944,40 @@ static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc) {
     NSInteger token = [objc_getAssociatedObject(mc, kMenuCloseTokenKey) integerValue] + 1;
     objc_setAssociatedObject(mc, kMenuCloseTokenKey, @(token), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(mc, kMenuClosingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    CGFloat fromR = mc.layer.cornerRadius;
-    MorphStop(mc);   // an open still running would leave the list scaled in its picture
-    UIView *ghost = host == win ? nil : [content resizableSnapshotViewFromRect:CGRectOffset(mc.frame, -content.frame.origin.x, -content.frame.origin.y)
-                                                           afterScreenUpdates:NO withCapInsets:UIEdgeInsetsZero];
+    // an open still under way is turned round from the shape it has reached
+    XCShape from = ShapeOf(cur, mc.layer.cornerRadius);
+    CGRect full = mc.frame;
+    CGFloat rowsAlpha = 1.0;
+    XCMorph *was = objc_getAssociatedObject(mc, kMenuMorphKey);
+    if (was && !was.closing) {
+        from = was.now;
+        from.x += CGRectGetMidX(cur) - was.to.x;
+        from.y += CGRectGetMidY(cur) - was.to.y;
+        full = CGRectMake(was.to.x - was.to.w / 2.0, was.to.y - was.to.h / 2.0, was.to.w, was.to.h);
+        CALayer *p = content.layer.presentationLayer;
+        if ([content.layer animationForKey:@"xc.menu.fade"] && p) rowsAlpha = p.opacity;
+    }
+    MorphStop(mc);
+    [content.layer removeAnimationForKey:@"xc.menu.fade"];
+    UIView *ghost = nil;
+    if (host != win) {
+        BOOL dark = YES;
+        for (UIView *s in mc.subviews) if ([s isKindOfClass:XCGlassView.class]) dark = ((XCGlassView *)s).glassDark;
+        ghost = [[UIView alloc] initWithFrame:CGRectMake(0, 0, full.size.width, full.size.height)];
+        CopyRows(content, content, CGPointMake(full.origin.x - content.frame.origin.x, full.origin.y - content.frame.origin.y),
+                 ghost, dark ? UIColor.whiteColor : UIColor.blackColor, 0);
+    }
     if (host != win) { [mc removeFromSuperview]; [win addSubview:mc]; }
     mc.transform = CGAffineTransformIdentity;
-    MorphStart(mc, cur, fromR, src, MenuTileRadius(src.size), YES);
+    mc.userInteractionEnabled = NO;   // a touch on the tile under it must get through: it reopens the list
+    MorphStart(mc, from, src, MenuTileRadius(src.size), YES);
     DropTileStandIn(mc);
     if (ghost) {
         ghost.userInteractionEnabled = NO;
-        ghost.frame = cur;
         [win addSubview:ghost];
         XCMorph *m = objc_getAssociatedObject(mc, kMenuMorphKey);
         m.ghost = ghost;
+        m.ghostFrom = rowsAlpha;
         [m apply];
     }
     UIView *snap = objc_getAssociatedObject(content, kMenuSnapKey);
@@ -3923,7 +3990,7 @@ static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc) {
         objc_setAssociatedObject(mc, kMenuStandKey, snap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"opacity"];
         a.fromValue = @0.0; a.toValue = @1.0;
-        a.beginTime = CACurrentMediaTime() + XC_MORPH_CLOSE_TIME * 0.55; a.duration = XC_MORPH_CLOSE_TIME * 0.45;
+        a.beginTime = CACurrentMediaTime() + XC_MORPH_CLOSE_TIME * 0.3; a.duration = XC_MORPH_CLOSE_TIME * 0.7;
         a.fillMode = kCAFillModeBackwards;
         [snap.layer addAnimation:a forKey:@"xc.menu.snap"];
     }
@@ -4447,7 +4514,18 @@ static void LayoutMenuContent(UIView *content) {
             // whatever an unfinished close left: the list held invisible, the card cut to its tile
             [content.layer removeAnimationForKey:@"xc.menu.out"];
             objc_setAssociatedObject(content, kMenuClosingUntilKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            if (mc) { MorphStop(mc); MenuBlobEnd(mc); objc_setAssociatedObject(mc, kMenuClosingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+            XCShape reached = { 0 };
+            BOOL resume = NO;
+            CGFloat reachedAlpha = 0.0;
+            XCMorph *old = objc_getAssociatedObject(mc, kMenuMorphKey);
+            if (old.closing) { reached = old.now; resume = YES; reachedAlpha = old.ghost.alpha; }
+            if (mc) {
+                MorphStop(mc);
+                MenuBlobEnd(mc);
+                mc.alpha = 1.0;
+                mc.userInteractionEnabled = YES;
+                objc_setAssociatedObject(mc, kMenuClosingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
             WatchMenuCard(content);
             MenuPlaceHold(content);
             HoldPageStill(panel);
@@ -4463,7 +4541,7 @@ static void LayoutMenuContent(UIView *content) {
             BOOL srcUsable = !CGRectIsNull(src) && src.size.width >= 20.0 && src.size.height >= 20.0 &&
                              src.size.width < ws.width - 12.0 && (fabs(src.origin.x) > 0.5 || fabs(src.origin.y) > 0.5);
             if (srcUsable)
-                AnimateMenuCardOpen(mc, content, [panel convertRect:src fromView:nil], cr, r);
+                AnimateMenuCardOpen(mc, content, [panel convertRect:src fromView:nil], cr, r, resume ? &reached : NULL, reachedAlpha);
         } else {
             [(XCMorph *)objc_getAssociatedObject(mc, kMenuMorphKey) apply];
         }
@@ -4493,7 +4571,10 @@ static void MenuNoteTouch(UIWindow *w, UIEvent *e) {
                 UIView *tile = s;   // the whole tile: its fill, glyph and label
                 while (tile.superview && fabs(tile.superview.bounds.size.width - s.bounds.size.width) < 2.0 &&
                        fabs(tile.superview.bounds.size.height - s.bounds.size.height) < 2.0) tile = tile.superview;
-                objc_setAssociatedObject(s, kMenuSnapKey, [tile snapshotViewAfterScreenUpdates:NO], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                // while a list is up or on its way back the tile is blank: the picture taken before it stays
+                NSNumber *until = objc_getAssociatedObject(s, kMenuClosingUntilKey);
+                if (!objc_getAssociatedObject(s, kMenuOpenKey) && !(until && CACurrentMediaTime() < until.doubleValue))
+                    objc_setAssociatedObject(s, kMenuSnapKey, [tile snapshotViewAfterScreenUpdates:NO], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 if (!gPageAlphas) gPageAlphas = [NSMapTable weakToStrongObjectsMapTable];
                 if (!gPageShapes) gPageShapes = [NSMapTable weakToStrongObjectsMapTable];
                 [gPageAlphas removeAllObjects];
