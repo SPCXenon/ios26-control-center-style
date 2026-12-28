@@ -2394,6 +2394,36 @@ static BOOL InEditMode(UIView *v) {
     return NO;
 }
 
+// The whole window as a text tree, a moment after something happened: class, place, scale and what of ours
+// is on it. Names and order of the stock views are what a blur over the wrong thing cannot be found without.
+static void TreeLine(NSMutableString *o, UIView *v, int depth, int *budget) {
+    if (depth > 16 || (*budget)-- <= 0) return;
+    CGAffineTransform t = v.transform;
+    [o appendFormat:@"%*s%@ %@", depth, "", NSStringFromClass(v.class), NSStringFromCGRect([v convertRect:v.bounds toView:nil])];
+    [o appendFormat:@" own=%.0fx%.0f a=%.2f%@", v.bounds.size.width, v.bounds.size.height, v.alpha, v.hidden ? @" HIDDEN" : @""];
+    if (fabs(t.a - 1.0) > 0.01 || fabs(t.d - 1.0) > 0.01) [o appendFormat:@" scale=%.2f,%.2f", t.a, t.d];
+    if (v.layer.cornerRadius > 0.01) [o appendFormat:@" r=%.1f", v.layer.cornerRadius];
+    for (CALayer *l in v.layer.sublayers)
+        if ([l.name hasPrefix:@"IOS26CC"] && !l.hidden) [o appendFormat:@" +%@(%.0fx%.0f)", l.name, l.bounds.size.width, l.bounds.size.height];
+    [o appendString:@"\n"];
+    for (UIView *s in v.subviews) TreeLine(o, s, depth + 1, budget);
+}
+
+static void DumpWindowLater(UIWindow *w, NSString *file, BOOL *pending) {
+    if (!gDebugDump || !w || *pending) return;
+    *pending = YES;
+    __weak UIWindow *weak = w;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        *pending = NO;
+        UIWindow *win = weak;
+        if (!win) return;
+        NSMutableString *o = [NSMutableString stringWithFormat:@"window %@\n", NSStringFromClass(win.class)];
+        int budget = 1500;
+        TreeLine(o, win, 0, &budget);
+        LGWriteDiagnostic(file, o);
+    });
+}
+
 static void ApplyStyle(UIView *v, CCKind kind) {
     EnsureMenuItemHooks();
     PruneStrayGlass(v.window);
@@ -2548,6 +2578,8 @@ static void SettleSlider(UIView *v) {
         UIView *strong = weak;
         if (!strong) return;
         ApplyStyle(strong, CCKindSlider);
+        static BOOL dumpPending;
+        DumpWindowLater(strong.window, @"ios26ccstyle-tree-slider.txt", &dumpPending);   // the volume HUD: no touch
         objc_setAssociatedObject(strong, kSettleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     });
 }
@@ -2901,6 +2933,11 @@ static void MenuRowTouch(UIWindow *w, UIEvent *e);
 static void (*orig_win_sendEvent)(UIWindow *, SEL, UIEvent *);
 static void new_win_sendEvent(UIWindow *self, SEL _cmd, UIEvent *e) {
     if (e.type == UIEventTypeTouches) { MenuNoteTouch(self, e); MenuRowTouch(self, e); }
+    if (e.type == UIEventTypeTouches && gDebugDump && [NSStringFromClass(self.class) containsString:@"ControlCenter"]) {
+        static BOOL dumpPending;
+        for (UITouch *t in [e touchesForWindow:self])
+            if (t.phase == UITouchPhaseEnded) DumpWindowLater(self, @"ios26ccstyle-tree-touch.txt", &dumpPending);
+    }
     if (MotionAllowed() && e.type == UIEventTypeTouches) PressEvent(self, e);
     orig_win_sendEvent(self, _cmd, e);
 }
