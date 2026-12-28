@@ -1012,6 +1012,14 @@ static void RemoveBgBlur(UIView *mat) {
 // The page behind Control Center is dimmed hard on the reference: a white screen comes out at 88/255 and a
 // black one at 12/255 (about 0.29 x the screen + 12), which is also what keeps bright widgets from
 // washing the tiles out. A black layer and a faint white one on top of the backdrop make that.
+// The Control Center fades its backdrop with the material's `weighting`, not only its alpha. Our dim followed
+// the alpha alone: it stayed, dark and still, after everything else was gone, until the window was hidden.
+static const void *kWeightKey = &kWeightKey;
+static CGFloat BackdropShown(UIView *mat) {
+    NSNumber *w = objc_getAssociatedObject(mat, kWeightKey);
+    return mat.alpha * (w ? MAX(0.0, MIN(1.0, w.doubleValue)) : 1.0);
+}
+
 static const void *kDimKey = &kDimKey;   // on the MTMaterialView: our dim view
 
 static void RemoveBgDim(UIView *mat) {
@@ -1041,7 +1049,7 @@ static void ApplyBgDim(UIView *s) {
     NSUInteger ai = [sib indexOfObject:anchor], di = [sib indexOfObject:d];
     if (d.superview != parent || di == NSNotFound || ai == NSNotFound || di != ai + 1) [parent insertSubview:d aboveSubview:anchor];
     if (!CGRectEqualToRect(d.frame, s.frame)) d.frame = s.frame;
-    if (fabs(d.alpha - s.alpha) > 0.001) d.alpha = s.alpha;
+    if (fabs(d.alpha - BackdropShown(s)) > 0.001) d.alpha = BackdropShown(s);
 }
 
 static void ScaleBackdrop(UIView *s) {
@@ -1055,7 +1063,7 @@ static void ScaleBackdrop(UIView *s) {
     }
     if (b.superview != parent) [parent insertSubview:b aboveSubview:s];
     if (!CGRectEqualToRect(b.frame, s.frame)) b.frame = s.frame;
-    if (fabs(b.alpha - s.alpha) > 0.001) b.alpha = s.alpha;
+    if (fabs(b.alpha - BackdropShown(s)) > 0.001) b.alpha = BackdropShown(s);
     [b updateRadius:30.0 * gBgBlur dark:IsDarkUI(s)];
     if (!s.hidden) s.hidden = YES;
 }
@@ -1064,9 +1072,19 @@ static void (*orig_setAlpha)(UIView *, SEL, CGFloat);
 static void hook_setAlpha(UIView *self, SEL _cmd, CGFloat a) {
     orig_setAlpha(self, _cmd, a);
     XCBlurView *b = objc_getAssociatedObject(self, kBlurViewKey);
-    if (b) b.alpha = a;
+    if (b) b.alpha = BackdropShown(self);
     UIView *d = objc_getAssociatedObject(self, kDimKey);
-    if (d) d.alpha = a;
+    if (d) d.alpha = BackdropShown(self);
+}
+
+static void (*orig_setWeighting)(UIView *, SEL, CGFloat);
+static void hook_setWeighting(UIView *self, SEL _cmd, CGFloat w) {
+    orig_setWeighting(self, _cmd, w);
+    objc_setAssociatedObject(self, kWeightKey, @(w), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    XCBlurView *b = objc_getAssociatedObject(self, kBlurViewKey);
+    if (b) b.alpha = BackdropShown(self);
+    UIView *d = objc_getAssociatedObject(self, kDimKey);
+    if (d) d.alpha = BackdropShown(self);
 }
 
 
@@ -1372,7 +1390,9 @@ static void SyncGlassIn(UIView *root, BOOL want, CGFloat radius, BOOL dark, int 
             NSUInteger si = [sib indexOfObject:s], gi = [sib indexOfObject:g];
             if (g.superview != root || gi == NSNotFound || gi != si + 1) [root insertSubview:g aboveSubview:s];
             if (!CGRectEqualToRect(g.frame, s.frame)) g.frame = s.frame;
-            CGFloat gr = IsBigSquare(s.bounds.size) ? BigTileRadius(s.bounds.size) : radius;
+            // (a radius above half the short side draws a pointed lens: the pills of the connectivity page)
+            CGFloat gr = IsBigSquare(s.bounds.size) ? BigTileRadius(s.bounds.size)
+                       : MIN(radius, MIN(s.bounds.size.width, s.bounds.size.height) / 2.0);
             g.layer.cornerCurve = GlassCurve(s.bounds.size, gr);
             g.layer.cornerRadius = gr;
             g.layer.masksToBounds = YES;
@@ -1537,8 +1557,10 @@ static BOOL LGIsSliderClass(Class cls) {
 // the module's shape. The tile is what you see; the slider under it gets no glass and no rim.
 static BOOL HasTemplateSibling(UIView *v) {
     CGSize vs = v.bounds.size;
+    if (vs.height > 200.0) return NO;   // expanded: the slider is what you see
     for (UIView *s in v.superview.subviews) {
         if (s == v || ![NSStringFromClass(s.class) containsString:@"ControlTemplateView"]) continue;
+        if (s.hidden || s.alpha < 0.05) continue;
         if (fabs(s.bounds.size.width - vs.width) <= 8.0 && fabs(s.bounds.size.height - vs.height) <= 8.0) return YES;
     }
     return NO;
@@ -1624,6 +1646,8 @@ static void SyncOwnGlass(UIView *v, CGFloat radius, BOOL dark, BOOL want, BOOL s
         if (!gGlassViews) gGlassViews = [NSHashTable weakObjectsHashTable];
         [gGlassViews addObject:g];
     }
+    radius = MIN(radius, MIN(v.bounds.size.width, v.bounds.size.height) / 2.0);
+    g.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     if (slider) ClearSliderTrack(v, YES);
     if (g.superview != v || [v.subviews indexOfObject:g] != 0) [v insertSubview:g atIndex:0];
     if (!CGRectEqualToRect(g.frame, v.bounds)) g.frame = v.bounds;
@@ -2357,6 +2381,19 @@ static void MatchInnerRadii(UIView *tile, UIView *root, CGFloat r, int depth) {
     }
 }
 
+// The module `v` belongs to is being edited (moved or resized).
+static BOOL InEditMode(UIView *v) {
+    for (int i = 0; v && i < 6; i++, v = v.superview) {
+        if (![NSStringFromClass(v.class) isEqualToString:@"CCUIContentModuleContentContainerView"]) continue;
+        CGFloat gap = 0, rin = 0;
+        for (UIView *s in v.superview.subviews)
+            if ([NSStringFromClass(s.class) isEqualToString:@"CCUIContentModuleBackgroundView"])
+                return EditOutlineGeometry(s, &gap, &rin);
+        return NO;
+    }
+    return NO;
+}
+
 static void ApplyStyle(UIView *v, CCKind kind) {
     EnsureMenuItemHooks();
     PruneStrayGlass(v.window);
@@ -2447,7 +2484,8 @@ static void ApplyStyle(UIView *v, CCKind kind) {
 
     BOOL darkUI = IsDarkUI(v);
     SetMaterialAlpha(v, 0, opaque ? 1.0 : (darkUI ? gMatAlpha : MAX(gMatAlpha, 0.6)));
-    BOOL glassWanted = gIsoGlass && !opaque;
+    // while editing, the stock material stays: our glass ended up over the controls and blurred them all
+    BOOL glassWanted = gIsoGlass && !opaque && !InEditMode(v);
     SyncGlass(v, kind, r, darkUI, glassWanted);
     BOOL glassOn = glassWanted && gRefract && GlassRendererReady();
 
@@ -2499,6 +2537,21 @@ static void RestyleTrackedGeom(void) {
 
 // CCUI occasionally resets its own corner radius right after the view lands in a
 // window, so re-apply once shortly afterwards.
+// A slider's own layout runs before its children's: the glass over the track was left at the size the volume
+// HUD had while it was still growing, a second small slider inside the first. One more pass, after them.
+static void SettleSlider(UIView *v) {
+    static const void *kSettleKey = &kSettleKey;
+    if (!v.window || objc_getAssociatedObject(v, kSettleKey)) return;
+    objc_setAssociatedObject(v, kSettleKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak UIView *weak = v;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIView *strong = weak;
+        if (!strong) return;
+        ApplyStyle(strong, CCKindSlider);
+        objc_setAssociatedObject(strong, kSettleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    });
+}
+
 static void ScheduleReapply(UIView *v, CCKind kind) {
     if (!v.window) return;
     __weak UIView *weak = v;
@@ -2556,6 +2609,7 @@ static BOOL InstallHook(const char *className, SEL sel, IMP replacement, IMP *or
         if (!outer) return;                                                         \
         objc_setAssociatedObject(self, kHookBusyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); \
         ApplyStyle(self, KIND);                                                     \
+        if (KIND == CCKindSlider) SettleSlider(self);                               \
     }                                                                               \
     static void (*orig_window_##TAG)(UIView *, SEL);                                \
     static void new_window_##TAG(UIView *self, SEL _cmd) {                          \
@@ -5649,6 +5703,7 @@ static void IOS26CCStyleInit(void) {
         InstallHook("UIWindow", @selector(sendEvent:), (IMP)new_win_sendEvent, (IMP *)&orig_win_sendEvent);
         LGLaunchStep("hook MTMaterialView setAlpha");
         InstallHook("MTMaterialView", @selector(setAlpha:), (IMP)hook_setAlpha, (IMP *)&orig_setAlpha);
+        InstallHook("MTMaterialView", NSSelectorFromString(@"setWeighting:"), (IMP)hook_setWeighting, (IMP *)&orig_setWeighting);
         // Only the Control Center pager: it was hooked on UIScrollView, so every scroll view in
         // SpringBoard (home screen, apps, menus) paid for two hooks that then bailed out on the
         // class-name check in ApplyPageScrollTo.
