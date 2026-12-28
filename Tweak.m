@@ -2421,7 +2421,7 @@ static void DumpWindowLater(UIWindow *w, NSString *file, BOOL *pending) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         *pending = NO;
         UIWindow *win = weak;
-        if (!win) return;
+        if (!win || win.hidden) return;   // a closed HUD must not overwrite the dump of the open one
         NSMutableString *o = [NSMutableString stringWithFormat:@"window %@\n", NSStringFromClass(win.class)];
         int budget = 1500;
         TreeLine(o, win, 0, &budget);
