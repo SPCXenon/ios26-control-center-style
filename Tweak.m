@@ -2381,17 +2381,22 @@ static void MatchInnerRadii(UIView *tile, UIView *root, CGFloat r, int depth) {
     }
 }
 
-// The module `v` belongs to is being edited (moved or resized).
-static BOOL InEditMode(UIView *v) {
-    for (int i = 0; v && i < 6; i++, v = v.superview) {
-        if (![NSStringFromClass(v.class) isEqualToString:@"CCUIContentModuleContentContainerView"]) continue;
-        CGFloat gap = 0, rin = 0;
-        for (UIView *s in v.superview.subviews)
-            if ([NSStringFromClass(s.class) isEqualToString:@"CCUIContentModuleBackgroundView"])
-                return EditOutlineGeometry(s, &gap, &rin);
-        return NO;
-    }
+// Edit mode lays a button module over every tile, as a sibling of the module's content, to catch the
+// drags. It draws nothing; glass on it blurred every control underneath.
+static BOOL IsEditCover(UIView *v) {
+    if (![NSStringFromClass(v.class) isEqualToString:@"CCUIButtonModuleView"]) return NO;
+    for (UIView *s in v.superview.subviews)
+        if ([NSStringFromClass(s.class) isEqualToString:@"CCUIContentModuleContentContainerView"]) return YES;
     return NO;
+}
+
+// The stock ring around an edited tile has its own, tighter corner: a second outline around ours.
+static void HideEditRing(UIView *cover) {
+    for (UIView *s in cover.superview.superview.subviews) {
+        if (![s isMemberOfClass:UIView.class] || s == cover.superview) continue;
+        CGFloat dw = s.bounds.size.width - cover.bounds.size.width, dh = s.bounds.size.height - cover.bounds.size.height;
+        if (dw > 2.0 && dw < 16.0 && dh > 2.0 && dh < 16.0) s.hidden = YES;
+    }
 }
 
 // The whole window as a text tree, a moment after something happened: class, place, scale and what of ours
@@ -2428,6 +2433,13 @@ static void ApplyStyle(UIView *v, CCKind kind) {
     EnsureMenuItemHooks();
     PruneStrayGlass(v.window);
     if (!v.window) return;
+    if (gEnabled && IsEditCover(v)) {
+        RestoreStock(v);
+        SyncOwnGlass(v, 0.0, NO, NO, NO);
+        HideDecor(v);
+        HideEditRing(v);
+        return;
+    }
     ApplyBackground(v);
     if (kind == CCKindModuleFill && gEnabled) {
         CGFloat gap = 0, rin = 0;
@@ -2514,8 +2526,7 @@ static void ApplyStyle(UIView *v, CCKind kind) {
 
     BOOL darkUI = IsDarkUI(v);
     SetMaterialAlpha(v, 0, opaque ? 1.0 : (darkUI ? gMatAlpha : MAX(gMatAlpha, 0.6)));
-    // while editing, the stock material stays: our glass ended up over the controls and blurred them all
-    BOOL glassWanted = gIsoGlass && !opaque && !InEditMode(v);
+        BOOL glassWanted = gIsoGlass && !opaque;
     SyncGlass(v, kind, r, darkUI, glassWanted);
     BOOL glassOn = glassWanted && gRefract && GlassRendererReady();
 
@@ -2579,7 +2590,8 @@ static void SettleSlider(UIView *v) {
         if (!strong) return;
         ApplyStyle(strong, CCKindSlider);
         static BOOL dumpPending;
-        DumpWindowLater(strong.window, @"ios26ccstyle-tree-slider.txt", &dumpPending);   // the volume HUD: no touch
+        DumpWindowLater(strong.window, [NSString stringWithFormat:@"ios26ccstyle-tree-slider-%@.txt",
+                                        NSStringFromClass(strong.window.class)], &dumpPending);   // the volume HUD: no touch
         objc_setAssociatedObject(strong, kSettleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     });
 }
