@@ -1390,6 +1390,7 @@ static void SyncGlassIn(UIView *root, BOOL want, CGFloat radius, BOOL dark, int 
             NSUInteger si = [sib indexOfObject:s], gi = [sib indexOfObject:g];
             if (g.superview != root || gi == NSNotFound || gi != si + 1) [root insertSubview:g aboveSubview:s];
             if (!CGRectEqualToRect(g.frame, s.frame)) g.frame = s.frame;
+            g.autoresizingMask = s.autoresizingMask;   // follow the material while the HUD animates its size
             // (a radius above half the short side draws a pointed lens: the pills of the connectivity page)
             CGFloat gr = IsBigSquare(s.bounds.size) ? BigTileRadius(s.bounds.size)
                        : MIN(radius, MIN(s.bounds.size.width, s.bounds.size.height) / 2.0);
@@ -1679,10 +1680,19 @@ static UIView *SliderTrackParent(UIView *root, UIView *slider, int depth) {
     return nil;
 }
 
+// Another liquid glass tweak draws its own views in the volume HUD; ours on top of it showed as a ghost.
+static BOOL HasForeignGlass(UIView *root, int depth) {
+    if (depth > 3) return NO;
+    for (UIView *s in root.subviews)
+        if ([NSStringFromClass(s.class) hasPrefix:@"LGLiveBackdrop"] || HasForeignGlass(s, depth + 1)) return YES;
+    return NO;
+}
+
 static void SyncGlass(UIView *v, CCKind kind, CGFloat radius, BOOL dark, BOOL enabled) {
     if (IsBigSquare(v.bounds.size)) radius = BigTileRadius(v.bounds.size);
     BOOL want = enabled && gRefract && GlassRendererReady();
     if (kind == CCKindSlider) {
+        if (HasForeignGlass(v, 0)) want = NO;
         BOOL under = HasTemplateSibling(v);
         UIView *tp = under ? nil : SliderTrackParent(v, v, 0);
         // the track material gets a glass above it, below the fill; with no track material a glass of its own
@@ -4247,6 +4257,9 @@ static CGFloat LGMenuCardRadius(CGFloat cardW, CGFloat cardH) {
     return MIN(34.0, MIN(cardW, MAX(28.0, MIN(byHeight, byWidth))));
 }
 
+// The tallest a list card can be. In landscape the window is 375 high and the card nearly fills it.
+static CGFloat CardMaxH(CGSize ws) { return ws.width > ws.height ? ws.height : ws.height * 0.85; }
+
 static void LayoutMenuContent(UIView *content) {
     if (!gEnabled || !gStyleMenus) return;
     UIView *panel = content.superview;
@@ -4254,8 +4267,13 @@ static void LayoutMenuContent(UIView *content) {
     UIWindow *win = content.window;
     CGSize ws = win ? win.bounds.size : CGSizeMake(10000.0, 10000.0);
     // a list card is a card: not a tile (142 x 64) and not the page
-    BOOL isCard = W0 >= 250.0 && H >= 150.0 && W0 <= ws.width - 12.0 && H <= ws.height * 0.85;
+    BOOL isCard = W0 >= 250.0 && H >= 150.0 && W0 <= ws.width - 12.0 && H <= CardMaxH(ws);
     XCMenuCardView *mc = objc_getAssociatedObject(content, kMenuCardKey);
+    static int sideways;
+    if (win && ws.width > ws.height && W0 >= 250.0 && sideways < 8) {
+        sideways++;
+        MenuLog([NSString stringWithFormat:@"landscape content=%@ window=%@ card=%d\n", NSStringFromCGSize(content.bounds.size), NSStringFromCGSize(ws), isCard]);
+    }
     if (!isCard) {
         // a tile: remember where it is (the card comes out of it), and give the tile back what the card took
         if (win && W0 > 20.0 && H > 20.0 && W0 < 250.0) {
@@ -4868,7 +4886,7 @@ static void StyleMenuItem(UIView *item, BOOL entering) {
     if (!content) {   // no material next to it: the nearest ancestor that is the size of a card
         for (UIView *a = item.superview; a && ![a isKindOfClass:UIWindow.class]; a = a.superview) {
             CGSize z = a.bounds.size, wz = item.window.bounds.size;
-            if (z.width >= 250.0 && z.height >= 150.0 && z.width <= wz.width - 12.0 && z.height <= wz.height * 0.85 &&
+            if (z.width >= 250.0 && z.height >= 150.0 && z.width <= wz.width - 12.0 && z.height <= CardMaxH(wz) &&
                 (a.superview == nil || a.superview.bounds.size.width >= z.width)) { content = a; break; }
         }
         static int missing;
@@ -4884,7 +4902,7 @@ static void StyleMenuItem(UIView *item, BOOL entering) {
     // audit showed hidden by the list code) is no card at all
     if (content) {
         CGSize cs = content.bounds.size, ws = item.window.bounds.size;
-        if (cs.width > ws.width - 12.0 || cs.height > ws.height * 0.85) return;
+        if (cs.width > ws.width - 12.0 || cs.height > CardMaxH(ws)) return;
         AdoptMenuContent(content);
         if (cs.width < 250.0 || cs.height < 150.0) return;
     }
