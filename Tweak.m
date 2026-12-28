@@ -2551,6 +2551,15 @@ static void ApplyStyle(UIView *v, CCKind kind) {
     if (kind == CCKindSlider) { DumpViewOnce(v, r, "slider"); DumpTileChain(v); }
     if (kind == CCKindContainer && b.size.width > 100.0 && b.size.width < 200.0 && fabs(b.size.width - b.size.height) < 12.0) DumpTileChain(v);
     if ((kind == CCKindContainer || kind == CCKindModuleFill) && HoldsSliderOfSameShape(v, 0)) decorOn = NO;
+    // The volume HUD lays its content out bigger than the slider view itself (47x147 in 35x111): a clip or
+    // a rim at the view's own size is a second, smaller slider inside the first.
+    if (kind == CCKindSlider)
+        for (UIView *s in v.subviews)
+            if (s.bounds.size.width > b.size.width + 4.0) {
+                decorOn = NO;
+                layer.masksToBounds = [objc_getAssociatedObject(v, kSysMasksKey) boolValue];
+                break;
+            }
     if (decorOn) ApplyDecor(v, b, r);
     else HideDecor(v);
 
