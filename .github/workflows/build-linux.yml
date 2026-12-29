@@ -1,0 +1,76 @@
+name: Build rootless tweak on Linux (experimental)
+
+# Linux toolchains only emit the old arm64e ABI, which iOS 14+ will not load on A12 and newer. The package is
+# unpacked afterwards, its binaries converted with allemande and signed again. Not proven on a phone.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ci-linux
+
+permissions:
+  contents: read
+
+env:
+  THEOS_SHA: 8167f59de02fd32cf45b16bfcb1330dfa5c9974c
+  SDKS_SHA: 0222fd5413cf4b9af096f37b4621afa2688572f7
+  ALLEMANDE_SHA: 43b2ca59ad3f6a55735b1f7b5cba8c34b55bd8f9
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install packaging tools
+        run: sudo apt-get update && sudo apt-get install -y fakeroot dpkg-dev libxml2 rsync xz-utils
+
+      - name: Lint and test
+        run: |
+          python3 tools/lint.py
+          cc -std=c99 -Wall -Wextra -Werror -o "$RUNNER_TEMP/lg_logic" tests/test_logic.c -lm
+          "$RUNNER_TEMP/lg_logic"
+
+      - name: Install Theos, toolchain and SDK
+        run: |
+          export THEOS="$RUNNER_TEMP/theos"
+          git clone https://github.com/theos/theos.git "$THEOS"
+          git -C "$THEOS" checkout "$THEOS_SHA"
+          git -C "$THEOS" submodule update --init --recursive
+          mkdir -p "$THEOS/toolchain/linux/iphone"
+          curl -fL https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz \
+            | tar -xJ -C "$THEOS/toolchain"
+          ls "$THEOS/toolchain/linux/iphone/bin" | head -30
+          git clone --filter=blob:none --no-checkout https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks"
+          git -C "$RUNNER_TEMP/sdks" sparse-checkout set iPhoneOS16.5.sdk
+          git -C "$RUNNER_TEMP/sdks" checkout "$SDKS_SHA"
+          cp -R "$RUNNER_TEMP/sdks/iPhoneOS16.5.sdk" "$THEOS/sdks/"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+
+      - name: Build allemande
+        run: |
+          git clone https://github.com/p0358/allemande.git "$RUNNER_TEMP/allemande"
+          git -C "$RUNNER_TEMP/allemande" checkout "$ALLEMANDE_SHA"
+          g++ -std=c++20 -O2 -o "$RUNNER_TEMP/allemande.bin" "$RUNNER_TEMP/allemande/main.cpp"
+
+      - name: Build package
+        run: make clean package FINALPACKAGE=1
+
+      - name: Convert to the new arm64e ABI
+        run: |
+          deb=$(ls packages/*.deb)
+          dpkg-deb -R "$deb" "$RUNNER_TEMP/pkg"
+          ldid="$THEOS/toolchain/linux/iphone/bin/ldid"
+          find "$RUNNER_TEMP/pkg" -type f \( -name '*.dylib' -o -name IOS26CCStylePrefs \) | while read -r f; do
+            "$RUNNER_TEMP/allemande.bin" "$f"
+            "$ldid" -S "$f"
+            python3 tools/check_abi.py "$f"
+          done
+          fakeroot dpkg-deb -Zxz -b "$RUNNER_TEMP/pkg" "$deb"
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: IOS26CCStyle-rootless-LINUX-experimental
+          path: packages/*.deb
