@@ -54,6 +54,16 @@ jobs:
           git -C "$RUNNER_TEMP/allemande" checkout "$ALLEMANDE_SHA"
           g++ -std=c++20 -O2 -o "$RUNNER_TEMP/allemande.bin" "$RUNNER_TEMP/allemande/main.cpp"
 
+      - name: Add the @available helper the Linux toolchain does not ship
+        run: |
+          cat >> Tweak.m <<'SHIM'
+
+          __attribute__((visibility("hidden"))) int32_t __isOSVersionAtLeast(int32_t major, int32_t minor, int32_t patch) {
+              NSOperatingSystemVersion v = { major, minor, patch };
+              return [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:v];
+          }
+          SHIM
+
       - name: Build package
         run: make clean package FINALPACKAGE=1
 
