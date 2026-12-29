@@ -62,6 +62,11 @@ jobs:
           cc -std=c99 -Wall -Wextra -Werror -o "$RUNNER_TEMP/lg_logic" tests/test_logic.c
           "$RUNNER_TEMP/lg_logic"
 
+      - name: Compile the Metal shader
+        run: |
+          python3 tools/extract_shader.py "$RUNNER_TEMP/glass.metal"
+          xcrun -sdk iphoneos metal -c "$RUNNER_TEMP/glass.metal" -o "$RUNNER_TEMP/glass.air"
+
       - name: Build package
         run: make clean package FINALPACKAGE=1
 

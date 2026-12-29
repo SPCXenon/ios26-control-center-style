@@ -13,6 +13,7 @@
 #import <pthread.h>
 #import <notify.h>
 #import <objc/message.h>
+#include "common/XCMorphState.h"
 #include <unistd.h>
 #include <string.h>
 #include <stdlib.h>
@@ -1173,6 +1174,7 @@ static BOOL gGlassObserverSet;
 
 @interface XCGlassView : UIView
 @property (nonatomic) CGFloat glassRadius;
+@property (nonatomic) BOOL morphing;   // the shader draws the liquid list card shape
 @property (nonatomic) BOOL glassDark;
 - (void)attachFilter;
 - (void)reloadFilter;
@@ -1222,6 +1224,7 @@ static BOOL gGlassObserverSet;
         }
         CGFloat scale = sqrt(8000.0 / MAX(1.0, sz.width * sz.height));
         scale = MIN(0.75, MAX(0.25, scale));
+        if (self.morphing) scale = 0.5;   // the outline is drawn by the shader: a quarter size would show
         if (fabs(scale - _appliedScale) > 0.02 && !(self.holdScale && _appliedScale > 0.0)) {
             [layer setValue:@(scale) forKey:@"scale"];
             _appliedScale = scale;
@@ -1234,9 +1237,10 @@ static BOOL gGlassObserverSet;
         if (_lastStep >= 0 && fabs(exact - (CGFloat)_lastStep) < 0.75) step = _lastStep;
         _lastStep = step;
 
-        NSMutableString *type = [NSMutableString stringWithFormat:@"xenon.liquidglass.cc.r%ld", (long)step];
+        NSMutableString *type = self.morphing ? [NSMutableString stringWithString:@"xenon.liquidglass.cc.morph"]
+                              : [NSMutableString stringWithFormat:@"xenon.liquidglass.cc.r%ld", (long)step];
         if (self.glassDark) [type appendString:@".dark"];
-        if (_variant) [type appendString:@".refresh"];
+        if (_variant && !self.morphing) [type appendString:@".refresh"];
         if ([_attachedType isEqualToString:type] && layer.filters.count == 1) return;
 
         Class filterCls = NSClassFromString(@"CAFilter");
@@ -3946,10 +3950,14 @@ static void MenuQuietStock(UIView *v, int depth) {
 @property (nonatomic) XCShape now;               // the shape of the last frame: what an interruption starts from
 @property (nonatomic) double progress;
 @property (nonatomic) BOOL tied;                  // drawn with the liquid tie to the tile
+@property (nonatomic) BOOL liquid;                // the renderer draws the shape
+@property (nonatomic) CGRect canvas;              // then the card keeps this frame for the whole morph
 - (void)apply;
 @end
 
 static const void *kMenuMorphKey = &kMenuMorphKey;
+static void LiquidEnd(XCMenuCardView *card);
+static void CopyRows(UIView *v, UIView *content, CGPoint origin, UIView *into, UIColor *ink, int depth);
 
 static XCShape ShapeOf(CGRect f, CGFloat r) {
     XCShape s = { CGRectGetMidX(f), CGRectGetMidY(f), f.size.width, f.size.height, r, 0.0 };
@@ -3959,6 +3967,7 @@ static XCShape ShapeOf(CGRect f, CGFloat r) {
 static void MorphStop(XCMenuCardView *card) {
     XCMorph *m = objc_getAssociatedObject(card, kMenuMorphKey);
     [m.link invalidate];
+    if (m.liquid) { LiquidEnd(card); m.rows.alpha = 1.0; }
     m.rows.layer.sublayerTransform = CATransform3DIdentity;
     if (m.rows) MenuBlur(m.rows.layer, 0.0);
     [m.ghost removeFromSuperview];
@@ -3980,11 +3989,14 @@ static void MorphStop(XCMenuCardView *card) {
         MenuQuietStock(card, 0);
         for (UIView *v = self.rows.superview; v && v != self.rows.window; v = v.superview) MenuDropStockMoves(v);
     }
-    if (u < 1.0) {
+    if (u < 1.0 && self.liquid) {
+        [self drawLiquid:s at:u];
+    } else if (u < 1.0) {
         XCShape tile = self.closing ? self.to : self.from;
         MenuBlobShape(card, s, CGPointMake(tile.x, tile.y), MIN(tile.w, tile.h) * 0.36,
                       self.tied ? xcTail(u, self.closing) : 0.0);
     } else {
+        if (self.liquid) { LiquidEnd(card); self.rows.alpha = 1.0; self.liquid = NO; }
         MenuBlobEnd(card);
         MenuCardShape(card, CGRectMake(s.x - s.w / 2.0, s.y - s.h / 2.0, s.w, s.h), s.r, YES);
     }
@@ -3997,12 +4009,56 @@ static void MorphStop(XCMenuCardView *card) {
     }
     if (rows) MenuBlur(rows.layer, 9.0 * (1.0 - xcSmooth((u - 0.30) / 0.55)));   // out of focus until the shape is there
     UIView *ghost = self.ghost;
-    if (ghost) MenuBlur(ghost.layer, 9.0 * xcSmooth(u / 0.45));
+    if (ghost && !self.liquid) MenuBlur(ghost.layer, 9.0 * xcSmooth(u / 0.45));   // under the glass the shader blurs
     if (ghost && ghost.bounds.size.width > 1.0 && ghost.bounds.size.height > 1.0) {
         ghost.center = CGPointMake(s.x, s.y);
         ghost.transform = CGAffineTransformMakeScale(s.w / ghost.bounds.size.width, s.h / ghost.bounds.size.height);
         ghost.alpha = self.ghostFrom * (1.0 - xcSmooth(u / 0.7));
+        if (self.liquid) {   // under the glass, which bends and blurs it; it stays inside the blob
+            double rx, ry;
+            xcCorner(s, &rx, &ry);
+            ghost.center = CGPointMake(s.x - self.canvas.origin.x, s.y - self.canvas.origin.y);
+            ghost.layer.cornerRadius = MIN(rx * ghost.bounds.size.width / s.w, ry * ghost.bounds.size.height / s.h);
+            ghost.layer.masksToBounds = YES;
+            ghost.alpha = self.closing ? self.ghostFrom * (1.0 - xcSmooth(u / 0.55))
+                                       : xcSmooth((u - 0.10) / 0.25) * (1.0 - xcSmooth((u - 0.78) / 0.22));
+        }
     }
+}
+- (void)drawLiquid:(XCShape)s at:(double)u {
+    XCMenuCardView *card = self.card;
+    CGRect c = self.canvas;
+    XCShape tile = self.closing ? self.to : self.from, open = self.closing ? self.from : self.to;
+    // the drop sits on the side of the tile away from the card, so the neck has somewhere to stretch
+    double dx = tile.x - open.x, dy = tile.y - open.y, d = hypot(dx, dy);
+    double dropX = tile.x + (d > 1.0 ? dx / d * tile.w * 0.22 : 0.0), dropY = tile.y + (d > 1.0 ? dy / d * tile.h * 0.22 : 0.0);
+    double tail = self.tied ? xcTail(u, self.closing) : 0.0, dropR = MIN(tile.w, tile.h) * 0.42 * sqrt(tail);
+    double rx, ry;
+    xcCorner(s, &rx, &ry);
+    XCMorphState m = {
+        (float)((s.x - c.origin.x) / c.size.width), (float)((s.y - c.origin.y) / c.size.height),
+        (float)(s.w / c.size.width), (float)(s.h / c.size.height),
+        (float)(rx / c.size.width), (float)(ry / c.size.height),
+        (float)((dropX - c.origin.x) / c.size.width), (float)((dropY - c.origin.y) / c.size.height),
+        (float)(dropR / c.size.width), (float)(MAX(1.0, dropR * 1.5) / c.size.width),
+        (float)(0.01 + 0.05 * gGlass), 1.0f };
+    xcMorphWrite(&m);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    card.frame = c;
+    card.layer.cornerRadius = 0.0;
+    for (UIView *v in card.subviews)
+        if ([v isKindOfClass:XCGlassView.class]) {
+            v.frame = card.bounds;
+            v.layer.cornerRadius = 0.0;
+            v.backgroundColor = nil;   // it would fill the whole canvas
+            ((XCGlassView *)v).morphing = YES;
+            [(XCGlassView *)v attachFilter];
+        }
+    MenuCardEdges(card, NO);
+    [CATransaction commit];
+    // the real rows come in over the glass once the shape is nearly there
+    if (self.rows) self.rows.alpha = xcSmooth((u - 0.72) / 0.28);
 }
 - (void)tick:(CADisplayLink *)link {
     XCMenuCardView *card = self.card;
@@ -4011,6 +4067,25 @@ static void MorphStop(XCMenuCardView *card) {
     if (self.progress >= 1.0) MorphStop(card);
 }
 @end
+
+// Back to an ordinary card: the glass takes its own shape and veil again.
+static void LiquidEnd(XCMenuCardView *card) {
+    XCMorphState none = { 0 };
+    xcMorphWrite(&none);
+    for (UIView *v in card.subviews)
+        if ([v isKindOfClass:XCGlassView.class]) {
+            XCGlassView *g = (XCGlassView *)v;
+            g.morphing = NO;
+            g.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.01 + 0.05 * gGlass];
+            [g attachFilter];
+        }
+}
+
+static BOOL LiquidAvailable(void) {   // false until backboardd runs a renderer that knows the shape
+    uint64_t ready = 0;
+    int token = xcMorphToken(3);
+    return token >= 0 && notify_get_state(token, &ready) == NOTIFY_STATUS_OK && ready == 1;
+}
 
 static void MorphStart(XCMenuCardView *card, XCShape from, CGRect to, CGFloat toR, BOOL closing, BOOL tied) {
     MorphStop(card);
@@ -4022,6 +4097,10 @@ static void MorphStart(XCMenuCardView *card, XCShape from, CGRect to, CGFloat to
     m.to = ShapeOf(to, toR);
     m.closing = closing;
     m.tied = tied;
+    m.liquid = LiquidAvailable();
+    CGRect a = CGRectMake(from.x - from.w / 2.0, from.y - from.h / 2.0, from.w, from.h);
+    m.canvas = CGRectInset(CGRectUnion(a, to), -24.0, -24.0);
+    if (m.liquid) MenuBlobEnd(card);
     m.began = CACurrentMediaTime();
     m.link = [CADisplayLink displayLinkWithTarget:m selector:@selector(tick:)];
     if (@available(iOS 15.0, *)) m.link.preferredFrameRateRange = CAFrameRateRangeMake(60.0, 60.0, 60.0);
@@ -4071,13 +4150,23 @@ static void AnimateMenuCardOpen(XCMenuCardView *card, UIView *content, CGRect fr
         });
     }
     m.rows = content;
+    if (m.liquid) {
+        BOOL dark = YES;
+        for (UIView *s in card.subviews) if ([s isKindOfClass:XCGlassView.class]) dark = ((XCGlassView *)s).glassDark;
+        UIView *under = [[UIView alloc] initWithFrame:CGRectMake(0, 0, to.size.width, to.size.height)];
+        under.userInteractionEnabled = NO;
+        CopyRows(content, content, CGPointMake(to.origin.x - content.frame.origin.x, to.origin.y - content.frame.origin.y),
+                 under, dark ? UIColor.whiteColor : UIColor.blackColor, 0);
+        [card insertSubview:under atIndex:0];
+        m.ghost = under;
+    }
     [m apply];
     // the rows swell out of the droplet with it
     CABasicAnimation *f = [CABasicAnimation animationWithKeyPath:@"opacity"];
     f.fromValue = @(resume ? resumeAlpha : 0.0); f.toValue = @1.0;
     f.beginTime = CACurrentMediaTime() + (resume ? 0.0 : 0.12); f.duration = 0.2;
     f.fillMode = kCAFillModeBackwards;
-    [content.layer addAnimation:f forKey:@"xc.menu.fade"];
+    if (!m.liquid) [content.layer addAnimation:f forKey:@"xc.menu.fade"];
 }
 
 // A picture of the list made of its own labels and icons. A snapshot lost the second lines, which are drawn
@@ -4150,8 +4239,9 @@ static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc) {
     DropTileStandIn(mc);
     if (ghost) {
         ghost.userInteractionEnabled = NO;
-        [win addSubview:ghost];
         XCMorph *m = objc_getAssociatedObject(mc, kMenuMorphKey);
+        if (m.liquid) [mc insertSubview:ghost atIndex:0];
+        else [win addSubview:ghost];
         m.ghost = ghost;
         m.ghostFrom = rowsAlpha;
         [m apply];

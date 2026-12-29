@@ -12,6 +12,7 @@
 #include <mach/mach_time.h>
 #import "LGHostRegistry.h"
 #import "LGLensRectState.h"
+#include "../common/XCMorphState.h"
 #import "LGSymbolResolver.h"
 #import "LGCoverSheetState.h"
 #include <stdio.h>
@@ -437,6 +438,14 @@ typedef struct {
     simd_float4 tintColor;
     float       blurPx;
     float       debugGrid;      // 1 = draw the sampling grid instead of glass (1:1 check)
+    // liquid list card (see XCMorphState.h), in source pixels; morphTie 0 = an ordinary surface
+    simd_float2 morphCentre;
+    simd_float2 morphHalf;
+    simd_float2 morphRadii;
+    simd_float2 morphDrop;
+    float       morphDropR;
+    float       morphTie;
+    float       morphVeil;
 } LGUniforms;
 
 // The render entry point has more arguments than the 11 we model. They are passed on the stack and
@@ -605,6 +614,13 @@ struct Uniforms {
     float4 tintColor;
     float  blurPx;
     float  debugGrid;
+    float2 morphCentre;
+    float2 morphHalf;
+    float2 morphRadii;
+    float2 morphDrop;
+    float  morphDropR;
+    float  morphTie;
+    float  morphVeil;
 };
 
 // Disc blur of the refracted backdrop (the glass filter itself carries no radius: a radius pads the
@@ -788,6 +804,21 @@ float4 lgRescueSample(texture2d<float, access::sample> src, sampler s,
     return c;
 }
 
+// The list card while it morphs: a box with elliptical corners, smoothly joined to the drop on its tile.
+float morphDistance(float2 p, constant Uniforms &u)
+{
+    float2 radii = clamp(u.morphRadii, float2(1.0), max(u.morphHalf, float2(1.0)));
+    float2 q = abs(p - u.morphCentre) - (u.morphHalf - radii);
+    float blob = (q.x > 0.0 && q.y > 0.0)
+        ? (length(q / radii) - 1.0) * min(radii.x, radii.y)
+        : max(q.x - radii.x, q.y - radii.y);
+    if (u.morphDropR < 0.5) return blob;
+    float drop = length(p - u.morphDrop) - u.morphDropR;
+    float k = max(u.morphTie, 1.0);
+    float h = saturate(0.5 + 0.5 * (blob - drop) / k);
+    return mix(blob, drop, h) - k * h * (1.0 - h);
+}
+
 float4 liquidGlassPixel(texture2d<float, access::sample> src,
                         texture2d<float, access::sample> glyphMask,
                         constant Uniforms &u, uint2 gid, uint2 dimensions)
@@ -837,7 +868,19 @@ float4 liquidGlassPixel(texture2d<float, access::sample> src,
     float edgeOpacity;
     bool subShape = false;
     float cornerBlend = 0.0;
-    if (u.useGlyphMask > 0.5) {
+    bool morph = u.morphTie > 0.0;
+    if (morph) {
+        signedDistance = morphDistance(px, u);
+        if (signedDistance > 1.0) return float4(0.0);
+        float2 gradient = float2(
+            morphDistance(px + float2(1.0, 0.0), u) - morphDistance(px - float2(1.0, 0.0), u),
+            morphDistance(px + float2(0.0, 1.0), u) - morphDistance(px - float2(0.0, 1.0), u));
+        dir = length(gradient) > 0.001 ? normalize(gradient) : float2(0.0, -1.0);
+        distFromSide = max(0.0, -signedDistance);
+        edgeOpacity = saturate(1.0 - max(0.0, signedDistance));
+        subShape = true;
+        R = 0.0;
+    } else if (u.useGlyphMask > 0.5) {
 
         float bestDistance = bezel + 1.0;
         float2 bestDirection = float2(0.0, -1.0);
@@ -992,6 +1035,7 @@ float4 liquidGlassPixel(texture2d<float, access::sample> src,
         // than its rim, which is the step ten points in from the edge.
         float4 flat = glassSample(src, s, captureUV, u, 12, 0.0);
         flat.rgb = mix(flat.rgb, u.tintColor.rgb, u.tintColor.a);
+        if (morph) flat.rgb = mix(flat.rgb, float3(1.0), u.morphVeil);
         return flat;
     }
 
@@ -1101,6 +1145,13 @@ float4 liquidGlassPixel(texture2d<float, access::sample> src,
     outRGB = 1.0 - (1.0 - outRGB) * (1.0 - highlight);
     if (subShape && distFromSide <= u.borderWidthPixels)
         outRGB = 1.0 - (1.0 - outRGB) * 0.82;
+    if (morph) {
+        // a lit edge all the way round, strongest toward the top left, and the card's white veil
+        float rim = 1.0 - smoothstep(0.0, u.borderWidthPixels * 2.5, distFromSide);
+        rim *= 0.16 + 0.20 * abs(dot(dir, float2(-0.7071, -0.7071)));
+        outRGB = 1.0 - (1.0 - outRGB) * (1.0 - rim);
+        outRGB = mix(outRGB, float3(1.0), u.morphVeil);
+    }
     return float4(outRGB, edgeOpacity);
 }
 
@@ -1406,6 +1457,7 @@ struct LGRadiusRoute { int host; float radiusRatio; bool dark; };
 static std::unordered_map<uint32_t, LGRadiusRoute> g_radiusRoutes;
 struct LGHostRoute { int host; bool dark; };
 static std::unordered_map<uint32_t, LGHostRoute> g_refreshRoutes;
+static std::unordered_map<uint32_t, LGHostRoute> g_morphRoutes;   // the liquid list card
 static const int kDynamicRadiusSteps = 32;
 
 static bool lgUsesDynamicRadiusRoute(int host) {
@@ -1424,6 +1476,15 @@ static const LGHostParams *lgHostParamsForAtom(uint32_t atom, bool *dark) {
         routed.radiusRatio = route->second.radiusRatio;
         if (dark) *dark = route->second.dark;
         return &routed;
+    }
+    auto morphRoute = g_morphRoutes.find(atom);
+    if (morphRoute != g_morphRoutes.end()) {
+        if (dark) *dark = morphRoute->second.dark;
+        static thread_local LGHostParams shaped;
+        os_unfair_lock_lock(&g_hostLock);
+        shaped = g_hostParams[morphRoute->second.host];
+        os_unfair_lock_unlock(&g_hostLock);
+        return &shaped;
     }
     auto refreshRoute = g_refreshRoutes.find(atom);
     if (refreshRoute != g_refreshRoutes.end()) {
@@ -1747,6 +1808,22 @@ static void ourCustomRender13(void *self, void *filter, void *layer, void *ctx,
                   hp->radiusRatio, radiusRatio, lu.radius,
                   hp->bezelWidthPoints, lu.bezelWidth);
         }
+    }
+
+    lu.morphTie = 0.0f;
+    lu.morphVeil = 0.0f;
+    XCMorphState m;
+    if (g_morphRoutes.count(ftype) && xcMorphRead(&m)) {
+        simd_float2 size = simd_make_float2((float)w, (float)h);
+        lu.morphCentre = simd_make_float2(m.cx, m.cy) * size;
+        lu.morphHalf   = simd_make_float2(m.w, m.h) * size * 0.5f;
+        lu.morphRadii  = simd_make_float2(m.rx, m.ry) * size;
+        lu.morphDrop   = simd_make_float2(m.dropX, m.dropY) * size;
+        lu.morphDropR  = m.dropR * (float)w;
+        lu.morphTie    = fmaxf(1.0f, m.tie * (float)w);
+        lu.morphVeil   = m.veil;
+        // the bent band may not be wider than the shape is half thick
+        lu.bezelWidth  = fmaxf(1.0f, fminf(lu.bezelWidth, fminf(lu.morphHalf.x, lu.morphHalf.y)));
     }
 
     lu.backdropZoom    = !strcmp(hp->prefPrefix, "PrefsSwitch") ? 0.75f : 1.0f;
@@ -2473,6 +2550,19 @@ static bool registerCustomFilter(void) {
             }
         }
     }
+
+    for (int i = 1; i < kHostCount; i++) {
+        if (!lgHostIsUsed(i)) continue;
+        NSString *base = [NSString stringWithUTF8String:kHostDefaults[i].typeName];
+        for (int dark = 0; dark < 2; dark++) {
+            NSString *name = [base stringByAppendingString:dark ? @".morph.dark" : @".morph"];
+            uint32_t atom = g_internAtom(name.UTF8String);
+            if (!atom) continue;
+            g_morphRoutes[atom] = { i, dark != 0 };
+            lgRegisterCustomAtom(atom, registrationDescriptor);
+        }
+    }
+    if (xcMorphToken(3) >= 0) notify_set_state(xcMorphToken(3), 1);   // SpringBoard may use the liquid card
 
     g_filterRegistered = true;
     {   // tell SpringBoard the renderer is live (it falls back to plain layers otherwise)
