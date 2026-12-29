@@ -65,6 +65,13 @@ int main(void) {
         expectClose("open passes through an oval (rx)", rx, oval.w / 2.0, 1e-9);
         expectClose("open passes through an oval (ry)", ry, oval.h / 2.0, 1e-9);
         xcCorner(xcMorphAt(tile, card, 1.0, 0), &rx, &ry);
+        expectClose("tail at open start", xcTail(0.0, 0), 1.0, 1e-9);
+        expectClose("tail gone when open", xcTail(1.0, 0), 0.0, 1e-9);
+        expectClose("tail gone when closed", xcTail(1.0, 1), 0.0, 1e-9);
+        double neck[12];
+        expectClose("no neck on top of each other", xcNeck(0, 0, 10, 0, 0, 10, 1.0, neck), 0, 0);
+        expectClose("neck", xcNeck(0, 0, 10, 0, 40, 20, 1.0, neck), 1, 0);
+        expectClose("neck waist narrower than drop", fabs(neck[2]) < 10.0, 1, 0);
         expectClose("card corners at rest", rx, 34.0, 1e-9);
         for (int i = 0; i <= 100; i++) {
             XCShape m = xcMorphAt(card, tile, i / 100.0, 1);

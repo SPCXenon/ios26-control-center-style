@@ -3826,6 +3826,7 @@ static void MenuCardShape(XCMenuCardView *mc, CGRect f, CGFloat r, BOOL decor) {
     [CATransaction commit];
 }
 
+static const void *kMenuBlurKey = &kMenuBlurKey;
 static const void *kMenuBlobKey = &kMenuBlobKey;   // on the card: its outline { mask, rim } while it is morphing
 
 // the card's own rounded rims would cut across the morphing outline
@@ -3846,11 +3847,31 @@ static void MenuBlobEnd(XCMenuCardView *mc) {
 }
 
 // The card cut to the morphing outline: a box with elliptical corners, up to a whole ellipse.
-static void MenuBlobShape(XCMenuCardView *mc, XCShape s) {
+// Blur on a layer of our own process; 0 takes it off again.
+static void MenuBlur(CALayer *l, CGFloat radius) {
+    if (radius < 0.3) { if (objc_getAssociatedObject(l, kMenuBlurKey)) { l.filters = nil; objc_setAssociatedObject(l, kMenuBlurKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); } return; }
+    if (!objc_getAssociatedObject(l, kMenuBlurKey)) {
+        Class cls = NSClassFromString(@"CAFilter");
+        id f = cls ? ((id (*)(Class, SEL, NSString *))objc_msgSend)(cls, NSSelectorFromString(@"filterWithType:"), @"gaussianBlur") : nil;
+        if (!f) return;
+        [f setValue:@"xcblur" forKey:@"name"];
+        l.filters = @[f];
+        objc_setAssociatedObject(l, kMenuBlurKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [l setValue:@(radius) forKeyPath:@"filters.xcblur.inputRadius"];
+}
+
+// `drop`: the middle of the tile and the radius of the drop left on it; `tail` 0...1 how strong the tie is.
+static void MenuBlobShape(XCMenuCardView *mc, XCShape s, CGPoint drop, CGFloat dropR, CGFloat tail) {
     double rx, ry;
     xcCorner(s, &rx, &ry);
     // the smaller radius as the view's own corner: it lies outside the outline, and the glass follows it
-    MenuCardShape(mc, CGRectMake(s.x - s.w / 2.0, s.y - s.h / 2.0, s.w, s.h), MIN(rx, ry), NO);
+    CGRect blob = CGRectMake(s.x - s.w / 2.0, s.y - s.h / 2.0, s.w, s.h);
+    CGFloat ar = dropR * sqrt(MAX(0.0, tail));
+    BOOL tied = NO;
+    if (@available(iOS 16.0, *)) tied = tail > 0.02 && ar > 1.0;
+    CGRect frame = tied ? CGRectUnion(blob, CGRectMake(drop.x - ar, drop.y - ar, ar * 2.0, ar * 2.0)) : blob;
+    MenuCardShape(mc, frame, tied ? 0.0 : MIN(rx, ry), NO);
     NSArray<CAShapeLayer *> *g = objc_getAssociatedObject(mc, kMenuBlobKey);
     if (!g) {
         CAShapeLayer *mask = [CAShapeLayer layer], *rim = [CAShapeLayer layer];
@@ -3862,7 +3883,33 @@ static void MenuBlobShape(XCMenuCardView *mc, XCShape s) {
         objc_setAssociatedObject(mc, kMenuBlobKey, g, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     CGRect b = mc.bounds;
-    CGPathRef path = CGPathCreateWithRoundedRect(b, MIN((CGFloat)rx, b.size.width / 2.0), MIN((CGFloat)ry, b.size.height / 2.0), NULL);
+    CGRect in = CGRectOffset(blob, -frame.origin.x, -frame.origin.y);
+    CGPathRef path = CGPathCreateWithRoundedRect(in, MIN((CGFloat)rx, in.size.width / 2.0), MIN((CGFloat)ry, in.size.height / 2.0), NULL);
+    if (@available(iOS 16.0, *)) if (tied) {
+        CGFloat ax = drop.x - frame.origin.x, ay = drop.y - frame.origin.y;
+        CGFloat br = MIN(in.size.width, in.size.height) * 0.4;
+        CGFloat dx = ax - CGRectGetMidX(in), dy = ay - CGRectGetMidY(in), d = hypot(dx, dy);
+        CGFloat reach = MIN(d, MAX(0.0, MAX(in.size.width, in.size.height) / 2.0 - br));
+        CGFloat bx = CGRectGetMidX(in) + (d > 0.5 ? dx / d * reach : 0.0), by = CGRectGetMidY(in) + (d > 0.5 ? dy / d * reach : 0.0);
+        CGPathRef dot = CGPathCreateWithEllipseInRect(CGRectMake(ax - ar, ay - ar, ar * 2.0, ar * 2.0), NULL);
+        CGPathRef joined = CGPathCreateCopyByUnioningPath(path, dot, false);
+        CGPathRelease(dot);
+        CGPathRelease(path);
+        path = joined;
+        double n[12];
+        if (xcNeck(ax, ay, ar, bx, by, br, tail, n)) {
+            CGMutablePathRef neck = CGPathCreateMutable();
+            CGPathMoveToPoint(neck, NULL, n[0], n[1]);
+            CGPathAddQuadCurveToPoint(neck, NULL, n[2], n[3], n[4], n[5]);
+            CGPathAddLineToPoint(neck, NULL, n[6], n[7]);
+            CGPathAddQuadCurveToPoint(neck, NULL, n[8], n[9], n[10], n[11]);
+            CGPathCloseSubpath(neck);
+            joined = CGPathCreateCopyByUnioningPath(path, neck, false);
+            CGPathRelease(neck);
+            CGPathRelease(path);
+            path = joined;
+        }
+    }
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     for (CAShapeLayer *l in g) { l.frame = b; l.path = path; }
@@ -3898,6 +3945,7 @@ static void MenuQuietStock(UIView *v, int depth) {
 @property (nonatomic) CGFloat ghostFrom;         // closing: how visible the list was when the close began
 @property (nonatomic) XCShape now;               // the shape of the last frame: what an interruption starts from
 @property (nonatomic) double progress;
+@property (nonatomic) BOOL tied;                  // drawn with the liquid tie to the tile
 - (void)apply;
 @end
 
@@ -3912,6 +3960,7 @@ static void MorphStop(XCMenuCardView *card) {
     XCMorph *m = objc_getAssociatedObject(card, kMenuMorphKey);
     [m.link invalidate];
     m.rows.layer.sublayerTransform = CATransform3DIdentity;
+    if (m.rows) MenuBlur(m.rows.layer, 0.0);
     [m.ghost removeFromSuperview];
     objc_setAssociatedObject(card, kMenuMorphKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
@@ -3925,14 +3974,16 @@ static void MorphStop(XCMenuCardView *card) {
     self.progress = u = fmax(u, self.progress);   // a layout pass between two frames never steps back
     XCShape s = xcMorphAt(self.from, self.to, u, self.closing);
     self.now = s;
-    if (self.closing) card.alpha = 1.0 - xcSmooth((u - 0.3) / 0.7);   // it dissolves into the tile
+    if (self.closing) card.alpha = 1.0 - xcSmooth((u - 0.68) / 0.32);   // solid until the tile takes the drop
     if (self.rows) {   // opening
         MenuQuietStock(self.rows, 0);
         MenuQuietStock(card, 0);
         for (UIView *v = self.rows.superview; v && v != self.rows.window; v = v.superview) MenuDropStockMoves(v);
     }
     if (u < 1.0) {
-        MenuBlobShape(card, s);
+        XCShape tile = self.closing ? self.to : self.from;
+        MenuBlobShape(card, s, CGPointMake(tile.x, tile.y), MIN(tile.w, tile.h) * 0.36,
+                      self.tied ? xcTail(u, self.closing) : 0.0);
     } else {
         MenuBlobEnd(card);
         MenuCardShape(card, CGRectMake(s.x - s.w / 2.0, s.y - s.h / 2.0, s.w, s.h), s.r, YES);
@@ -3944,7 +3995,9 @@ static void MorphStop(XCMenuCardView *card) {
         CGFloat tx = s.x - cx - sx * (self.to.x - cx), ty = s.y - cy - sy * (self.to.y - cy);
         rows.layer.sublayerTransform = CATransform3DConcat(CATransform3DMakeScale(sx, sy, 1.0), CATransform3DMakeTranslation(tx, ty, 0.0));
     }
+    if (rows) MenuBlur(rows.layer, 9.0 * (1.0 - xcSmooth((u - 0.30) / 0.55)));   // out of focus until the shape is there
     UIView *ghost = self.ghost;
+    if (ghost) MenuBlur(ghost.layer, 9.0 * xcSmooth(u / 0.45));
     if (ghost && ghost.bounds.size.width > 1.0 && ghost.bounds.size.height > 1.0) {
         ghost.center = CGPointMake(s.x, s.y);
         ghost.transform = CGAffineTransformMakeScale(s.w / ghost.bounds.size.width, s.h / ghost.bounds.size.height);
@@ -3959,7 +4012,7 @@ static void MorphStop(XCMenuCardView *card) {
 }
 @end
 
-static void MorphStart(XCMenuCardView *card, XCShape from, CGRect to, CGFloat toR, BOOL closing) {
+static void MorphStart(XCMenuCardView *card, XCShape from, CGRect to, CGFloat toR, BOOL closing, BOOL tied) {
     MorphStop(card);
     XCMorph *m = [XCMorph new];
     m.card = card;
@@ -3968,6 +4021,7 @@ static void MorphStart(XCMenuCardView *card, XCShape from, CGRect to, CGFloat to
     m.ghostFrom = 1.0;
     m.to = ShapeOf(to, toR);
     m.closing = closing;
+    m.tied = tied;
     m.began = CACurrentMediaTime();
     m.link = [CADisplayLink displayLinkWithTarget:m selector:@selector(tick:)];
     if (@available(iOS 15.0, *)) m.link.preferredFrameRateRange = CAFrameRateRangeMake(60.0, 60.0, 60.0);
@@ -3996,7 +4050,7 @@ static void AnimateMenuCardOpen(XCMenuCardView *card, UIView *content, CGRect fr
         start.x += CGRectGetMidX(to) - CGRectGetMidX(shown.CGRectValue);
         start.y += CGRectGetMidY(to) - CGRectGetMidY(shown.CGRectValue);
     }
-    MorphStart(card, start, to, toR, NO);
+    MorphStart(card, start, to, toR, NO, !(resume && shown));   // a turned-round close is not tied to the tile
     XCMorph *m = objc_getAssociatedObject(card, kMenuMorphKey);
     UIView *snap = objc_getAssociatedObject(content, kMenuSnapKey);
     NSValue *src = objc_getAssociatedObject(content, kMenuSrcKey);
@@ -4092,7 +4146,7 @@ static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc) {
     if (host != win) { [mc removeFromSuperview]; [win addSubview:mc]; }
     mc.transform = CGAffineTransformIdentity;
     mc.userInteractionEnabled = NO;   // a touch on the tile under it must get through: it reopens the list
-    MorphStart(mc, from, src, MenuTileRadius(src.size), YES);
+    MorphStart(mc, from, src, MenuTileRadius(src.size), YES, YES);
     DropTileStandIn(mc);
     if (ghost) {
         ghost.userInteractionEnabled = NO;

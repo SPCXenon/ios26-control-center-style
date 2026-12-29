@@ -9,7 +9,7 @@
 // centre, size, corner radius, and roundness: 0 = that radius, 1 = the corners meet as an ellipse
 typedef struct { double x, y, w, h, r, q; } XCShape;
 
-#define XC_MORPH_OPEN_TIME  0.46
+#define XC_MORPH_OPEN_TIME  0.48
 #define XC_MORPH_CLOSE_TIME 0.42
 
 static inline double xcMix(double a, double b, double f) { return a + (b - a) * f; }
@@ -74,6 +74,26 @@ static inline XCShape xcMorphAt(XCShape a, XCShape b, double u, int closing) {
     XCShape s = { out[0], out[1], fmax(1.0, out[2]), fmax(1.0, out[3]), 0.0, fmax(0.0, fmin(1.0, out[5])) };
     s.r = fmax(0.0, fmin(out[4], fmin(s.w, s.h) * 0.5));
     return s;
+}
+
+// How much of the liquid tie to the tile there is at progress u: it holds while the drop pulls away and
+// snaps before the card has formed; on the way back it forms late and the tile swallows the drop.
+static inline double xcTail(double u, int closing) {
+    if (!closing) return 1.0 - xcSmooth((u - 0.22) / 0.34);
+    return xcSmooth((u - 0.42) / 0.22) * (1.0 - xcSmooth((u - 0.90) / 0.10));
+}
+
+// The neck between the drop on the tile (centre ax,ay radius ar) and the round end of the blob (bx,by,br):
+// pts = a1, control, b1, b2, control, a2; two quadratic curves pinched in the middle. 0 = nothing to tie.
+static inline int xcNeck(double ax, double ay, double ar, double bx, double by, double br, double tail, double pts[12]) {
+    double dx = bx - ax, dy = by - ay, d = sqrt(dx * dx + dy * dy);
+    if (d < 1.0 || ar < 1.0 || br < 1.0 || tail <= 0.02) return 0;
+    double nx = -dy / d, ny = dx / d, mx = (ax + bx) * 0.5, my = (ay + by) * 0.5;
+    double waist = fmin(ar, br) * 0.9 * tail * fmin(1.0, (ar + br) / d);
+    double p[12] = { ax + nx * ar, ay + ny * ar, mx + nx * waist, my + ny * waist, bx + nx * br, by + ny * br,
+                     bx - nx * br, by - ny * br, mx - nx * waist, my - ny * waist, ax - nx * ar, ay - ny * ar };
+    for (int i = 0; i < 12; i++) pts[i] = p[i];
+    return 1;
 }
 
 // Where the top of a list card goes on screen: just above its tile's top when it fits below, else its
