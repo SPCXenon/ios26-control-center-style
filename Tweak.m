@@ -3957,6 +3957,19 @@ static void MenuQuietStock(UIView *v, int depth) {
 
 static const void *kMenuMorphKey = &kMenuMorphKey;
 static void LiquidEnd(XCMenuCardView *card);
+static const void *kLiquidFrostKey = &kLiquidFrostKey;   // on the glass: the frost it had before the morph
+
+// The list's visibility while the renderer draws the shape. Presentation only: WatchMenuCard reads a list
+// with no alpha as a card that has gone, and would close it.
+static void LiquidRows(UIView *rows, double alpha) {
+    CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    a.fromValue = @(alpha);
+    a.toValue = @(alpha);
+    a.duration = 10.0;
+    a.fillMode = kCAFillModeBoth;
+    a.removedOnCompletion = NO;
+    [rows.layer addAnimation:a forKey:@"xc.menu.fade"];
+}
 static void CopyRows(UIView *v, UIView *content, CGPoint origin, UIView *into, UIColor *ink, int depth);
 
 static XCShape ShapeOf(CGRect f, CGFloat r) {
@@ -3967,7 +3980,7 @@ static XCShape ShapeOf(CGRect f, CGFloat r) {
 static void MorphStop(XCMenuCardView *card) {
     XCMorph *m = objc_getAssociatedObject(card, kMenuMorphKey);
     [m.link invalidate];
-    if (m.liquid) { LiquidEnd(card); m.rows.alpha = 1.0; }
+    if (m.liquid) { LiquidEnd(card); [m.rows.layer removeAnimationForKey:@"xc.menu.fade"]; }
     m.rows.layer.sublayerTransform = CATransform3DIdentity;
     if (m.rows) MenuBlur(m.rows.layer, 0.0);
     [m.ghost removeFromSuperview];
@@ -3996,7 +4009,7 @@ static void MorphStop(XCMenuCardView *card) {
         MenuBlobShape(card, s, CGPointMake(tile.x, tile.y), MIN(tile.w, tile.h) * 0.36,
                       self.tied ? xcTail(u, self.closing) : 0.0);
     } else {
-        if (self.liquid) { LiquidEnd(card); self.rows.alpha = 1.0; self.liquid = NO; }
+        if (self.liquid) { LiquidEnd(card); [self.rows.layer removeAnimationForKey:@"xc.menu.fade"]; self.liquid = NO; }
         MenuBlobEnd(card);
         MenuCardShape(card, CGRectMake(s.x - s.w / 2.0, s.y - s.h / 2.0, s.w, s.h), s.r, YES);
     }
@@ -4051,6 +4064,7 @@ static void MorphStop(XCMenuCardView *card) {
         if ([v isKindOfClass:XCGlassView.class]) {
             v.frame = card.bounds;
             v.layer.cornerRadius = 0.0;
+            if (v.backgroundColor) objc_setAssociatedObject(v, kLiquidFrostKey, v.backgroundColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             v.backgroundColor = nil;   // it would fill the whole canvas
             ((XCGlassView *)v).morphing = YES;
             [(XCGlassView *)v attachFilter];
@@ -4058,7 +4072,7 @@ static void MorphStop(XCMenuCardView *card) {
     MenuCardEdges(card, NO);
     [CATransaction commit];
     // the real rows come in over the glass once the shape is nearly there
-    if (self.rows) self.rows.alpha = xcSmooth((u - 0.72) / 0.28);
+    if (self.rows) LiquidRows(self.rows, xcSmooth((u - 0.72) / 0.28));
 }
 - (void)tick:(CADisplayLink *)link {
     XCMenuCardView *card = self.card;
@@ -4070,15 +4084,22 @@ static void MorphStop(XCMenuCardView *card) {
 
 // Back to an ordinary card: the glass takes its own shape and veil again.
 static void LiquidEnd(XCMenuCardView *card) {
-    XCMorphState none = { 0 };
-    xcMorphWrite(&none);
+    // the last shape stays published: the renderer may still draw a frame before the glass changes over
     for (UIView *v in card.subviews)
         if ([v isKindOfClass:XCGlassView.class]) {
             XCGlassView *g = (XCGlassView *)v;
             g.morphing = NO;
-            g.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.01 + 0.05 * gGlass];
+            UIColor *frost = objc_getAssociatedObject(g, kLiquidFrostKey);
+            g.backgroundColor = frost ?: [UIColor colorWithWhite:1.0 alpha:0.01 + 0.05 * gGlass];
+            if (frost) {
+                CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"backgroundColor"];
+                a.fromValue = (__bridge id)UIColor.clearColor.CGColor;
+                a.duration = 0.14;
+                [g.layer addAnimation:a forKey:@"xc.menu.frost"];
+            }
             [g attachFilter];
         }
+    MenuCardEdges(card, YES);
 }
 
 static BOOL LiquidAvailable(void) {   // false until backboardd runs a renderer that knows the shape
