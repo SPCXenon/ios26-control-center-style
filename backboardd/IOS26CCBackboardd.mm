@@ -445,7 +445,6 @@ typedef struct {
     simd_float2 morphDrop;
     float       morphDropR;
     float       morphTie;
-    float       morphVeil;
 } LGUniforms;
 
 // The render entry point has more arguments than the 11 we model. They are passed on the stack and
@@ -620,7 +619,6 @@ struct Uniforms {
     float2 morphDrop;
     float  morphDropR;
     float  morphTie;
-    float  morphVeil;
 };
 
 // Disc blur of the refracted backdrop (the glass filter itself carries no radius: a radius pads the
@@ -1035,7 +1033,6 @@ float4 liquidGlassPixel(texture2d<float, access::sample> src,
         // than its rim, which is the step ten points in from the edge.
         float4 flat = glassSample(src, s, captureUV, u, 12, 0.0);
         flat.rgb = mix(flat.rgb, u.tintColor.rgb, u.tintColor.a);
-        if (morph) flat.rgb = mix(flat.rgb, float3(1.0), u.morphVeil);
         return flat;
     }
 
@@ -1146,11 +1143,10 @@ float4 liquidGlassPixel(texture2d<float, access::sample> src,
     if (subShape && distFromSide <= u.borderWidthPixels)
         outRGB = 1.0 - (1.0 - outRGB) * 0.82;
     if (morph) {
-        // a lit edge all the way round, strongest toward the top left, and the card's white veil
+        // a lit edge all the way round, strongest toward the top left
         float rim = 1.0 - smoothstep(0.0, u.borderWidthPixels * 2.5, distFromSide);
         rim *= 0.16 + 0.20 * abs(dot(dir, float2(-0.7071, -0.7071)));
         outRGB = 1.0 - (1.0 - outRGB) * (1.0 - rim);
-        outRGB = mix(outRGB, float3(1.0), u.morphVeil);
     }
     return float4(outRGB, edgeOpacity);
 }
@@ -1811,7 +1807,6 @@ static void ourCustomRender13(void *self, void *filter, void *layer, void *ctx,
     }
 
     lu.morphTie = 0.0f;
-    lu.morphVeil = 0.0f;
     XCMorphState m;
     if (g_morphRoutes.count(ftype) && xcMorphRead(&m)) {
         simd_float2 size = simd_make_float2((float)w, (float)h);
@@ -1821,7 +1816,11 @@ static void ourCustomRender13(void *self, void *filter, void *layer, void *ctx,
         lu.morphDrop   = simd_make_float2(m.dropX, m.dropY) * size;
         lu.morphDropR  = m.dropR * (float)w;
         lu.morphTie    = fmaxf(1.0f, m.tie * (float)w);
-        lu.morphVeil   = m.veil;
+        // the card's frost comes in with the shape, in the grey the finished card has
+        if (m.veil > lu.tintColor.w) {
+            float grey = darkTint ? 0.10f : 0.96f;
+            lu.tintColor = simd_make_float4(grey, grey, grey, fminf(m.veil, 1.0f));
+        }
         // the bent band may not be wider than the shape is half thick
         lu.bezelWidth  = fmaxf(1.0f, fminf(lu.bezelWidth, fminf(lu.morphHalf.x, lu.morphHalf.y)));
     }

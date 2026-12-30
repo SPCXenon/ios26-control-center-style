@@ -4035,6 +4035,8 @@ static void MorphStop(XCMenuCardView *card) {
             ghost.layer.masksToBounds = YES;
             ghost.alpha = self.closing ? self.ghostFrom * (1.0 - xcSmooth(u / 0.55))
                                        : xcSmooth((u - 0.10) / 0.25) * (1.0 - xcSmooth((u - 0.78) / 0.22));
+            // never quite gone: its movement is what makes the glass above it draw the next shape
+            ghost.alpha = MAX(0.02, ghost.alpha);
         }
     }
 }
@@ -4048,13 +4050,19 @@ static void MorphStop(XCMenuCardView *card) {
     double tail = self.tied ? xcTail(u, self.closing) : 0.0, dropR = MIN(tile.w, tile.h) * 0.42 * sqrt(tail);
     double rx, ry;
     xcCorner(s, &rx, &ry);
+    // the frost builds with the shape, so nothing changes shade when the renderer hands the card back
+    BOOL dark = YES;
+    for (UIView *v in card.subviews)
+        if ([v isKindOfClass:XCGlassView.class]) dark = ((XCGlassView *)v).glassDark;
+    double thin = 0.01 + 0.05 * gGlass;
+    double frosted = self.closing ? 1.0 - xcSmooth(u / 0.45) : xcSmooth((u - 0.55) / 0.45);
     XCMorphState m = {
         (float)((s.x - c.origin.x) / c.size.width), (float)((s.y - c.origin.y) / c.size.height),
         (float)(s.w / c.size.width), (float)(s.h / c.size.height),
         (float)(rx / c.size.width), (float)(ry / c.size.height),
         (float)((dropX - c.origin.x) / c.size.width), (float)((dropY - c.origin.y) / c.size.height),
         (float)(dropR / c.size.width), (float)(MAX(1.0, dropR * 1.5) / c.size.width),
-        (float)(0.01 + 0.05 * gGlass), 1.0f };
+        (float)(thin + ((dark ? 0.72 : 0.74) - thin) * frosted), 1.0f };
     xcMorphWrite(&m);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -4091,12 +4099,6 @@ static void LiquidEnd(XCMenuCardView *card) {
             g.morphing = NO;
             UIColor *frost = objc_getAssociatedObject(g, kLiquidFrostKey);
             g.backgroundColor = frost ?: [UIColor colorWithWhite:1.0 alpha:0.01 + 0.05 * gGlass];
-            if (frost) {
-                CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"backgroundColor"];
-                a.fromValue = (__bridge id)UIColor.clearColor.CGColor;
-                a.duration = 0.14;
-                [g.layer addAnimation:a forKey:@"xc.menu.frost"];
-            }
             [g attachFilter];
         }
     MenuCardEdges(card, YES);

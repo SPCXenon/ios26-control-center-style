@@ -8,7 +8,7 @@
 typedef struct {
     float cx, cy, w, h;          // blob: centre and size
     float rx, ry, dropX, dropY;  // blob corner radii, centre of the drop on the tile
-    float dropR, tie, veil, on;  // drop radius and smooth-union width (both of canvas width), white veil, 1 = live
+    float dropR, tie, veil, on;  // drop radius and smooth-union width (both of canvas width), frost, 1 = live
 } XCMorphState;
 
 static inline int xcMorphToken(int i) {   // 0...2 the state, 3 "the renderer can draw it"
