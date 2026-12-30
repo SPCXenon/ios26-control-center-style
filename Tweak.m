@@ -3650,7 +3650,8 @@ static void WatchMenuCard(UIView *content) {
         BOOL gone = !c.window || c.hidden || c.alpha < 0.05 || c.bounds.size.width < 250.0 || c.bounds.size.height < 150.0 ||
                     c.superview.hidden || c.superview.alpha < 0.05;
         if (gone) { CloseMenuCard(c); return; }
-        CheckMenuRows(c);
+        // the rows are read after the morph: a layout in the middle of it drops frames
+        if (CACurrentMediaTime() - gMenuTouchAt > 0.6) CheckMenuRows(c);
         if (c.superview) RestorePageAlphas(c.superview);
         WatchMenuCard(c);
     });
@@ -3997,12 +3998,14 @@ static void MorphStop(XCMenuCardView *card) {
     XCShape s = xcMorphAt(self.from, self.to, u, self.closing);
     self.now = s;
     if (self.closing) card.alpha = 1.0 - xcSmooth((u - 0.68) / 0.32);   // solid until the tile takes the drop
-    if (self.rows) {   // opening
+    if (self.rows && u < 1.0) {   // opening
         MenuQuietStock(self.rows, 0);
         MenuQuietStock(card, 0);
         for (UIView *v = self.rows.superview; v && v != self.rows.window; v = v.superview) MenuDropStockMoves(v);
     }
-    if (u < 1.0 && self.liquid) {
+    if (self.liquid && (u < 1.0 || !self.closing)) {
+        // at rest too: handed back to the ordinary glass the card changed shade and lost the lit rim
+        if (u >= 1.0) self.canvas = CGRectInset(CGRectMake(s.x - s.w / 2.0, s.y - s.h / 2.0, s.w, s.h), -24.0, -24.0);
         [self drawLiquid:s at:u];
     } else if (u < 1.0) {
         XCShape tile = self.closing ? self.to : self.from;
@@ -4062,7 +4065,7 @@ static void MorphStop(XCMenuCardView *card) {
         (float)(rx / c.size.width), (float)(ry / c.size.height),
         (float)((dropX - c.origin.x) / c.size.width), (float)((dropY - c.origin.y) / c.size.height),
         (float)(dropR / c.size.width), (float)(MAX(1.0, dropR * 1.5) / c.size.width),
-        (float)(thin + ((dark ? 0.72 : 0.74) - thin) * frosted), 1.0f };
+        (float)(thin + ((dark ? 0.55 : 0.62) - thin) * frosted), 1.0f };
     xcMorphWrite(&m);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -4080,13 +4083,24 @@ static void MorphStop(XCMenuCardView *card) {
     MenuCardEdges(card, NO);
     [CATransaction commit];
     // the real rows come in over the glass once the shape is nearly there
-    if (self.rows) LiquidRows(self.rows, xcSmooth((u - 0.72) / 0.28));
+    if (self.rows) {
+        if (u < 1.0) LiquidRows(self.rows, xcSmooth((u - 0.72) / 0.28));
+        else [self.rows.layer removeAnimationForKey:@"xc.menu.fade"];
+    }
+    HideDecor(card);   // the renderer lights the edge: a second rim would run round the whole canvas
 }
 - (void)tick:(CADisplayLink *)link {
     XCMenuCardView *card = self.card;
     if (!card) { [link invalidate]; return; }
     [self applyAt:link.targetTimestamp];   // the time this frame is shown, so the steps are even
-    if (self.progress >= 1.0) MorphStop(card);
+    if (self.progress < 1.0) return;
+    if (self.liquid && !self.closing) {   // open: it stays as it is until the close turns it round
+        [link invalidate];
+        self.link = nil;
+        [self.ghost removeFromSuperview];
+    } else {
+        MorphStop(card);
+    }
 }
 @end
 
@@ -4827,7 +4841,7 @@ static void LayoutMenuContent(UIView *content) {
             MenuPlaceHold(content);
             HoldPageStill(panel);
             __weak UIView *wc = content, *wp = panel;
-            for (NSNumber *d in @[@0.0, @0.06, @0.2, @0.45, @0.9, @1.5]) {
+            for (NSNumber *d in @[@0.0, @0.55, @0.9, @1.5]) {   // none while the shape moves: each one drops frames
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                     UIView *c = wc, *pn = wp;
                     if (c && pn && objc_getAssociatedObject(c, kMenuOpenKey)) { RestorePageAlphas(pn); HideInnerGlass(pn, nil, YES, 0); }
