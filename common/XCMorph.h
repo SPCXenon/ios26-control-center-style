@@ -1,7 +1,5 @@
-// The liquid shape a Wi-Fi / Bluetooth list card goes through between its tile and itself, after the
-// frame-by-frame reference: the tile's corners swell until it is an oval, the oval travels and grows,
-// and its corners square off into the card with a small overshoot. The way back is the same in reverse,
-// ending in a slight squeeze. One shape throughout.
+// The liquid shape a Wi-Fi / Bluetooth list card goes through between its tile and itself. One shape
+// throughout, always with round corners; see xcMorphAt.
 #ifndef XC_MORPH_H
 #define XC_MORPH_H
 #include <math.h>
@@ -9,8 +7,8 @@
 // centre, size, corner radius, and roundness: 0 = that radius, 1 = the corners meet as an ellipse
 typedef struct { double x, y, w, h, r, q; } XCShape;
 
-#define XC_MORPH_OPEN_TIME  0.48
-#define XC_MORPH_CLOSE_TIME 0.42
+#define XC_MORPH_OPEN_TIME  0.55
+#define XC_MORPH_CLOSE_TIME 0.60
 
 static inline double xcMix(double a, double b, double f) { return a + (b - a) * f; }
 
@@ -27,31 +25,37 @@ static inline void xcCorner(XCShape s, double *rx, double *ry) {
     *ry = xcMix(r, s.h * 0.5, q);
 }
 
-static inline XCShape xcShape(XCShape a, XCShape b, double fp, double fw, double fh, double q) {
-    XCShape s = { xcMix(a.x, b.x, fp), xcMix(a.y, b.y, fp), xcMix(a.w, b.w, fw), xcMix(a.h, b.h, fh),
-                  xcMix(a.r, b.r, fp), q };
+// A shape on the way from `a` to `b`: the centre `p` of the way, with its own size and corner radius.
+static inline XCShape xcKey(XCShape a, XCShape b, double p, double w, double h, double r) {
+    XCShape s = { xcMix(a.x, b.x, p), xcMix(a.y, b.y, p), w, h, fmin(r, fmin(w, h) * 0.5), 0.0 };
     return s;
 }
 
-// The shape at progress u (0...1) on the way from `a` to `b`: a smooth curve through the keys.
+// The shape at progress u (0...1) on the way from `a` to `b`: a smooth curve through the keys, after the
+// slow-motion reference. Opening, the tile pinches into a drop, stretches into a tall pill that lags in
+// width, then fills out. Closing, the card holds while its list fades, narrows to a pill and drops back.
 static inline XCShape xcMorphAt(XCShape a, XCShape b, double u, int closing) {
     enum { MAXK = 6, C = 6 };
     XCShape k[MAXK];
     double t[MAXK];
     int n = 0;
-    b.q = 0.0;   // `a` keeps its roundness: an interrupted morph starts from where it was
+    b.q = 0.0;
     t[n] = 0.0; k[n++] = a;
     if (!closing) {
-        t[n] = 0.24; k[n++] = xcShape(a, b, 0.06, 0.04, 0.22, 0.75);   // rounding off on the tile
-        t[n] = 0.50; k[n++] = xcShape(a, b, 0.50, 0.34, 0.55, 1.00);   // an oval, on its way
-        t[n] = 0.76; k[n++] = xcShape(a, b, 0.90, 0.90, 0.88, 0.40);
-        t[n] = 0.90; k[n] = xcShape(a, b, 1.00, 1.00, 1.00, 0.03);
-        k[n].w = b.w * 1.03; k[n].h = b.h * 1.015; n++;
+        double d = fmin(a.w, a.h), w, h;   // the tile's short side
+        t[n] = 0.14; k[n++] = xcKey(a, b, 0.08, d * 1.20, d * 1.05, d);
+        w = xcMix(d, b.w, 0.24); h = xcMix(d, b.h, 0.62);
+        t[n] = 0.34; k[n++] = xcKey(a, b, 0.42, w, h, w);
+        w = xcMix(d, b.w, 0.68); h = xcMix(d, b.h, 0.93);
+        t[n] = 0.55; k[n++] = xcKey(a, b, 0.80, w, h, w * 0.40);
+        t[n] = 0.76; k[n++] = xcKey(a, b, 0.98, b.w * 0.985, b.h * 1.012, b.r * 1.45);
     } else {
-        t[n] = 0.28; k[n++] = xcShape(a, b, 0.10, 0.22, 0.14, 0.50);
-        t[n] = 0.55; k[n++] = xcShape(a, b, 0.55, 0.66, 0.45, 1.00);
-        t[n] = 0.82; k[n] = xcShape(a, b, 1.00, 1.00, 1.00, 0.70);
-        k[n].w = b.w * 0.94; k[n].h = b.h * 1.10; n++;
+        double d = fmin(b.w, b.h), w, h;
+        t[n] = 0.22; k[n++] = xcKey(a, b, 0.05, a.w * 0.96, a.h * 0.985, a.r * 1.25);
+        w = xcMix(d, a.w, 0.40); h = xcMix(d, a.h, 0.66);
+        t[n] = 0.48; k[n++] = xcKey(a, b, 0.42, w, h, w);
+        t[n] = 0.72; k[n++] = xcKey(a, b, 0.84, d * 1.05, d * 1.22, d);
+        t[n] = 0.88; k[n++] = xcKey(a, b, 1.00, b.w * 0.82, d, d);
     }
     t[n] = 1.0; k[n++] = b;
     u = fmax(0.0, fmin(1.0, u));

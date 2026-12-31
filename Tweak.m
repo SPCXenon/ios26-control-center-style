@@ -3981,12 +3981,13 @@ static XCShape ShapeOf(CGRect f, CGFloat r) {
     return s;
 }
 
+static double gLayoutWorst;   // ms: the slowest card layout since the last morph began
 static void MorphStop(XCMenuCardView *card) {
     XCMorph *m = objc_getAssociatedObject(card, kMenuMorphKey);
     [m.link invalidate];
     static int told;
     if (m.liquid && m.ticks > 1 && told++ < 24)
-        MenuLog([NSString stringWithFormat:@"morph closing=%d ticks=%d worst=%.0fms\n", m.closing, m.ticks, m.worstTick * 1000.0]);
+        MenuLog([NSString stringWithFormat:@"morph closing=%d ticks=%d worst=%.0fms layout=%.0fms\n", m.closing, m.ticks, m.worstTick * 1000.0, gLayoutWorst]);
     if (m.liquid) { LiquidEnd(card); [m.rows.layer removeAnimationForKey:@"xc.menu.fade"]; }
     m.rows.layer.sublayerTransform = CATransform3DIdentity;
     if (m.rows) MenuBlur(m.rows.layer, 0.0);
@@ -4031,7 +4032,7 @@ static void MorphStop(XCMenuCardView *card) {
     }
     if (rows) MenuBlur(rows.layer, 9.0 * (1.0 - xcSmooth((u - 0.30) / 0.55)));   // out of focus until the shape is there
     UIView *ghost = self.ghost;
-    if (ghost && !self.liquid) MenuBlur(ghost.layer, 9.0 * xcSmooth(u / 0.45));   // under the glass the shader blurs
+    if (ghost && (!self.liquid || self.closing)) MenuBlur(ghost.layer, 9.0 * xcSmooth(u / 0.45));   // under the glass the shader blurs
     if (ghost && ghost.bounds.size.width > 1.0 && ghost.bounds.size.height > 1.0) {
         ghost.center = CGPointMake(s.x, s.y);
         ghost.transform = CGAffineTransformMakeScale(s.w / ghost.bounds.size.width, s.h / ghost.bounds.size.height);
@@ -4042,7 +4043,7 @@ static void MorphStop(XCMenuCardView *card) {
             ghost.center = CGPointMake(s.x - self.canvas.origin.x, s.y - self.canvas.origin.y);
             ghost.layer.cornerRadius = MIN(rx * ghost.bounds.size.width / s.w, ry * ghost.bounds.size.height / s.h);
             ghost.layer.masksToBounds = YES;
-            ghost.alpha = self.closing ? self.ghostFrom * (1.0 - xcSmooth(u / 0.55))
+            ghost.alpha = self.closing ? self.ghostFrom * (1.0 - xcSmooth(u / 0.50))
                                        : xcSmooth((u - 0.10) / 0.25) * (1.0 - xcSmooth((u - 0.78) / 0.22));
             // never quite gone: its movement is what makes the glass above it draw the next shape
             ghost.alpha = MAX(0.02, ghost.alpha);
@@ -4094,7 +4095,8 @@ static void MorphStop(XCMenuCardView *card) {
     [CATransaction commit];
     // the real rows come in over the glass once the shape is nearly there
     if (self.rows) {
-        if (u < 1.0) LiquidRows(self.rows, xcSmooth((u - 0.72) / 0.28));
+        if (u < 1.0) LiquidRows(self.rows, self.closing ? 0.0 : xcSmooth((u - 0.45) / 0.45));
+        if (!self.closing) MenuBlur(self.rows.layer, 8.0 * (1.0 - xcSmooth((u - 0.45) / 0.50)));
         else [self.rows.layer removeAnimationForKey:@"xc.menu.fade"];
     }
     HideDecor(card);   // the renderer lights the edge: a second rim would run round the whole canvas
@@ -4138,6 +4140,7 @@ static BOOL LiquidAvailable(void) {   // false until backboardd runs a renderer 
 
 static void MorphStart(XCMenuCardView *card, XCShape from, CGRect to, CGFloat toR, BOOL closing, BOOL tied) {
     MorphStop(card);
+    gLayoutWorst = 0.0;
     XCMorph *m = [XCMorph new];
     m.card = card;
     m.from = from;
@@ -4289,7 +4292,7 @@ static void AnimateMenuCardClose(UIView *content, XCMenuCardView *mc) {
     if (ghost) {
         ghost.userInteractionEnabled = NO;
         XCMorph *m = objc_getAssociatedObject(mc, kMenuMorphKey);
-        if (m.liquid) [mc insertSubview:ghost atIndex:0];
+        if (m.liquid) [mc addSubview:ghost];   // over the glass: the list is seen to blur and fade, not vanish
         else [win addSubview:ghost];
         m.ghost = ghost;
         m.ghostFrom = rowsAlpha;
@@ -4445,15 +4448,19 @@ static BOOL MenuRowExtent(UIScrollView *sc, CGFloat *first, CGFloat *last) {
 // must not reach it: a tall card at 46 pt reads as a pill. Wide cards keep a little more
 // roundness than tall ones, hence the width term.
 static CGFloat LGMenuCardRadius(CGFloat cardW, CGFloat cardH) {
-    CGFloat byHeight = cardH * 0.10;
-    CGFloat byWidth  = cardW * 0.13;
-    return MIN(34.0, MIN(cardW, MAX(28.0, MIN(byHeight, byWidth))));
+    return MIN(34.0, MIN(cardW, cardH) / 2.0);   // the reference's corners, whatever the card's height
 }
 
 // The tallest a list card can be. In landscape the window is 375 high and the card nearly fills it.
 static CGFloat CardMaxH(CGSize ws) { return ws.width > ws.height ? ws.height : ws.height * 0.85; }
 
+static void LayoutMenuContentNow(UIView *content);
 static void LayoutMenuContent(UIView *content) {
+    CFTimeInterval began = CACurrentMediaTime();
+    LayoutMenuContentNow(content);
+    gLayoutWorst = MAX(gLayoutWorst, (CACurrentMediaTime() - began) * 1000.0);
+}
+static void LayoutMenuContentNow(UIView *content) {
     if (!gEnabled || !gStyleMenus) return;
     UIView *panel = content.superview;
     CGFloat W0 = content.bounds.size.width, H = content.bounds.size.height;

@@ -1127,11 +1127,12 @@ float4 liquidGlassPixel(texture2d<float, access::sample> src,
 
     {
         // the bent band carries the page's colour harder than the flat middle does
-        float band = 1.0 - smoothstep(0.0, bezel * 0.6, distFromSide);
+        float band = morph ? 0.0 : 1.0 - smoothstep(0.0, bezel * 0.6, distFromSide);
         float bl = dot(bg.rgb, float3(0.2126, 0.7152, 0.0722));
         bg.rgb = saturate(mix(float3(bl), bg.rgb, 1.0 + 0.7 * band));
     }
     float3 outRGB = mix(bg.rgb, u.tintColor.rgb, u.tintColor.a);
+    if (!morph) {
     float highlight = quartzGlassHighlight(distFromSide, bezel, dir,
                                            u.fresnelGlareStrength,
                                            -0.78539816339) *
@@ -1142,10 +1143,10 @@ float4 liquidGlassPixel(texture2d<float, access::sample> src,
     outRGB = 1.0 - (1.0 - outRGB) * (1.0 - highlight);
     if (subShape && distFromSide <= u.borderWidthPixels)
         outRGB = 1.0 - (1.0 - outRGB) * 0.82;
-    if (morph) {
-        // a lit edge all the way round, strongest toward the top left
-        float rim = 1.0 - smoothstep(0.0, u.borderWidthPixels * 2.5, distFromSide);
-        rim *= 0.16 + 0.20 * abs(dot(dir, float2(-0.7071, -0.7071)));
+    } else {
+        // the reference's edge: one thin line, a little brighter top and bottom, no glare
+        float rim = 1.0 - smoothstep(0.0, u.borderWidthPixels * 1.2, distFromSide);
+        rim *= 0.04 + 0.14 * abs(dir.y);
         outRGB = 1.0 - (1.0 - outRGB) * (1.0 - rim);
     }
     return float4(outRGB, edgeOpacity);
@@ -1822,7 +1823,9 @@ static void ourCustomRender13(void *self, void *filter, void *layer, void *ctx,
             lu.tintColor = simd_make_float4(grey, grey, grey, fminf(m.veil, 1.0f));
         }
         // the bent band may not be wider than the shape is half thick
-        lu.bezelWidth  = fmaxf(1.0f, fminf(lu.bezelWidth, fminf(lu.morphHalf.x, lu.morphHalf.y)));
+        // a narrower, colourless bend than on a tile: the reference shows no fringes round the card
+        lu.bezelWidth  = fmaxf(1.0f, fminf(lu.bezelWidth * 0.6f, fminf(lu.morphHalf.x, lu.morphHalf.y)));
+        lu.dispersionStrength = 0.0f;
     }
 
     lu.backdropZoom    = !strcmp(hp->prefPrefix, "PrefsSwitch") ? 0.75f : 1.0f;

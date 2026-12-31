@@ -60,10 +60,10 @@ int main(void) {
     {
         XCShape tile = { 90, 300, 150, 64, 32, 0 }, card = { 140, 330, 242, 190, 34, 0 };
         double rx, ry;
-        XCShape oval = xcMorphAt(tile, card, 0.50, 0);
-        xcCorner(oval, &rx, &ry);
-        expectClose("open passes through an oval (rx)", rx, oval.w / 2.0, 1e-9);
-        expectClose("open passes through an oval (ry)", ry, oval.h / 2.0, 1e-9);
+        XCShape pill = xcMorphAt(tile, card, 0.34, 0);
+        xcCorner(pill, &rx, &ry);
+        expectClose("open passes through a pill: round ends", rx, pill.w / 2.0, 1e-9);
+        expectInt("and that pill is taller than wide", pill.h > pill.w, 1);
         xcCorner(xcMorphAt(tile, card, 1.0, 0), &rx, &ry);
         expectClose("tail at open start", xcTail(0.0, 0), 1.0, 1e-9);
         expectClose("tail gone when open", xcTail(1.0, 0), 0.0, 1e-9);
