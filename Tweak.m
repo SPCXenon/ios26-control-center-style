@@ -628,10 +628,11 @@ static CAGradientLayer *EnsureGradient(UIView *v, const void *key, NSString *nam
 }
 
 // System appearance of the view (Control Center follows light/dark mode).
+// Control Center is dark glass in both appearances, as on stock iOS. Following the system turned the
+// tiles and list cards solid white, with white icons on them, whenever Dark Mode was off.
 static BOOL IsDarkUI(UIView *v) {
-    UIUserInterfaceStyle st = v.window.traitCollection.userInterfaceStyle;
-    if (st == UIUserInterfaceStyleUnspecified) st = v.traitCollection.userInterfaceStyle;
-    return st != UIUserInterfaceStyleLight;
+    (void)v;
+    return YES;
 }
 
 // --- Rim ----------------------------------------------------------------------
@@ -1023,6 +1024,11 @@ static CGFloat BackdropShown(UIView *mat) {
 
 static const void *kDimKey = &kDimKey;   // on the MTMaterialView: our dim view
 
+// On a fast swipe away the backdrop is gone before the tiles are, and glass over the sharp, bright home
+// screen blows out. The glass therefore fades with the backdrop.
+static double gBackdropLevel = 1.0;
+static void FadeGlassWithBackdrop(UIView *mat);
+
 static void RemoveBgDim(UIView *mat) {
     UIView *d = objc_getAssociatedObject(mat, kDimKey);
     if (!d) return;
@@ -1076,6 +1082,7 @@ static void hook_setAlpha(UIView *self, SEL _cmd, CGFloat a) {
     if (b) b.alpha = BackdropShown(self);
     UIView *d = objc_getAssociatedObject(self, kDimKey);
     if (d) d.alpha = BackdropShown(self);
+    if (b || d) FadeGlassWithBackdrop(self);
 }
 
 static void (*orig_setWeighting)(UIView *, SEL, CGFloat);
@@ -1086,6 +1093,7 @@ static void hook_setWeighting(UIView *self, SEL _cmd, CGFloat w) {
     if (b) b.alpha = BackdropShown(self);
     UIView *d = objc_getAssociatedObject(self, kDimKey);
     if (d) d.alpha = BackdropShown(self);
+    if (b || d) FadeGlassWithBackdrop(self);
 }
 
 
@@ -1313,6 +1321,20 @@ static BOOL gGlassObserverSet;
 
 @end
 
+static const void *kFadeBaseKey = &kFadeBaseKey;   // on an XCGlassView: its alpha before the fade
+static void FadeGlassWithBackdrop(UIView *mat) {
+    gBackdropLevel = MIN(1.0, BackdropShown(mat) * 1.5);
+    BOOL full = gBackdropLevel > 0.99;
+    for (UIView *g in gGlassViews.allObjects) {
+        if (g.window != mat.window) continue;
+        NSNumber *base = objc_getAssociatedObject(g, kFadeBaseKey);
+        if (full && !base) continue;
+        if (!base) { base = @(g.alpha); objc_setAssociatedObject(g, kFadeBaseKey, base, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+        g.alpha = base.doubleValue * gBackdropLevel;
+        if (full) objc_setAssociatedObject(g, kFadeBaseKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
 static void GlassParametersReloaded(CFNotificationCenterRef c, void *o, CFStringRef n,
                                     const void *obj, CFDictionaryRef info) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1410,7 +1432,7 @@ static void SyncGlassIn(UIView *root, BOOL want, CGFloat radius, BOOL dark, int 
             // A collapsed tile's glass is fully visible. The tile chain from a phone showed the Wi-Fi tile's
             // glass at alpha 0 (the Flashlight tile's at 1), so those tiles had no blur at all once their
             // card had been up. Nothing but a list card or an expanded panel may take it away.
-            if (want && root.bounds.size.height < 240.0 && !MenuCardActiveIn(root) &&
+            if (want && gBackdropLevel > 0.99 && root.bounds.size.height < 240.0 && !MenuCardActiveIn(root) &&
                 (g.alpha < 0.99 || g.layer.opacity < 0.99) && ![g.layer animationForKey:@"opacity"]) {
                 static int healLogs = 0;
                 if (healLogs++ < 12)
@@ -4066,12 +4088,22 @@ static void MorphStop(XCMenuCardView *card) {
         if ([v isKindOfClass:XCGlassView.class]) dark = ((XCGlassView *)v).glassDark;
     double thin = 0.01 + 0.05 * gGlass;
     double frosted = self.closing ? 1.0 - xcSmooth(u / 0.45) : xcSmooth((u - 0.55) / 0.45);
+    // The renderer's picture is in the screen's own portrait space, also when Control Center is sideways.
+    UIView *host = card.superview;
+    id<UICoordinateSpace> screen = UIScreen.mainScreen.fixedCoordinateSpace;
+    CGPoint o = [host convertPoint:c.origin toCoordinateSpace:screen];
+    CGPoint ax = [host convertPoint:CGPointMake(c.origin.x + 100.0, c.origin.y) toCoordinateSpace:screen];
+    BOOL turned = fabs(ax.y - o.y) > fabs(ax.x - o.x);
+    CGRect fc = [host convertRect:c toCoordinateSpace:screen];
+    CGPoint mid = [host convertPoint:CGPointMake(s.x, s.y) toCoordinateSpace:screen];
+    CGPoint drop = [host convertPoint:CGPointMake(dropX, dropY) toCoordinateSpace:screen];
+    double cw = turned ? c.size.height : c.size.width, ch = turned ? c.size.width : c.size.height;
     XCMorphState m = {
-        (float)((s.x - c.origin.x) / c.size.width), (float)((s.y - c.origin.y) / c.size.height),
-        (float)(s.w / c.size.width), (float)(s.h / c.size.height),
-        (float)(rx / c.size.width), (float)(ry / c.size.height),
-        (float)((dropX - c.origin.x) / c.size.width), (float)((dropY - c.origin.y) / c.size.height),
-        (float)(dropR / c.size.width), (float)(MAX(1.0, dropR * 1.5) / c.size.width),
+        (float)((mid.x - fc.origin.x) / fc.size.width), (float)((mid.y - fc.origin.y) / fc.size.height),
+        (float)((turned ? s.h : s.w) / cw), (float)((turned ? s.w : s.h) / ch),
+        (float)((turned ? ry : rx) / cw), (float)((turned ? rx : ry) / ch),
+        (float)((drop.x - fc.origin.x) / fc.size.width), (float)((drop.y - fc.origin.y) / fc.size.height),
+        (float)(dropR / cw), (float)(MAX(1.0, dropR * 1.5) / cw),
         (float)(thin + ((dark ? 0.55 : 0.62) - thin) * frosted), 1.0f };
     xcMorphWrite(&m);
     [CATransaction begin];
