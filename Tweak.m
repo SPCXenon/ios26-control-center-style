@@ -3953,6 +3953,9 @@ static void MenuQuietStock(UIView *v, int depth) {
 @property (nonatomic) BOOL tied;                  // drawn with the liquid tie to the tile
 @property (nonatomic) BOOL liquid;                // the renderer draws the shape
 @property (nonatomic) CGRect canvas;              // then the card keeps this frame for the whole morph
+@property (nonatomic) BOOL nudge;                 // flips each step, so the glass is drawn again
+@property (nonatomic) int ticks;                  // frames stepped, and the longest wait between two
+@property (nonatomic) CFTimeInterval lastTick, worstTick;
 - (void)apply;
 @end
 
@@ -3981,6 +3984,9 @@ static XCShape ShapeOf(CGRect f, CGFloat r) {
 static void MorphStop(XCMenuCardView *card) {
     XCMorph *m = objc_getAssociatedObject(card, kMenuMorphKey);
     [m.link invalidate];
+    static int told;
+    if (m.liquid && m.ticks > 1 && told++ < 24)
+        MenuLog([NSString stringWithFormat:@"morph closing=%d ticks=%d worst=%.0fms\n", m.closing, m.ticks, m.worstTick * 1000.0]);
     if (m.liquid) { LiquidEnd(card); [m.rows.layer removeAnimationForKey:@"xc.menu.fade"]; }
     m.rows.layer.sublayerTransform = CATransform3DIdentity;
     if (m.rows) MenuBlur(m.rows.layer, 0.0);
@@ -4075,8 +4081,12 @@ static void MorphStop(XCMenuCardView *card) {
         if ([v isKindOfClass:XCGlassView.class]) {
             v.frame = card.bounds;
             v.layer.cornerRadius = 0.0;
-            if (v.backgroundColor) objc_setAssociatedObject(v, kLiquidFrostKey, v.backgroundColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            v.backgroundColor = nil;   // it would fill the whole canvas
+            if (v.backgroundColor && CGColorGetAlpha(v.backgroundColor.CGColor) > 0.1)
+                objc_setAssociatedObject(v, kLiquidFrostKey, v.backgroundColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            // The frost would fill the whole canvas. What stays is too faint to see, but changing it makes the
+            // render server draw the glass again: a new shape alone does not, and the close stood still.
+            self.nudge = !self.nudge;
+            v.backgroundColor = [UIColor colorWithWhite:1.0 alpha:self.nudge ? 0.004 : 0.002];
             ((XCGlassView *)v).morphing = YES;
             [(XCGlassView *)v attachFilter];
         }
@@ -4092,6 +4102,8 @@ static void MorphStop(XCMenuCardView *card) {
 - (void)tick:(CADisplayLink *)link {
     XCMenuCardView *card = self.card;
     if (!card) { [link invalidate]; return; }
+    if (self.ticks++ > 0) self.worstTick = MAX(self.worstTick, link.timestamp - self.lastTick);
+    self.lastTick = link.timestamp;
     [self applyAt:link.targetTimestamp];   // the time this frame is shown, so the steps are even
     if (self.progress < 1.0) return;
     if (self.liquid && !self.closing) {   // open: it stays as it is until the close turns it round
