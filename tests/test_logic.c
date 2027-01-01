@@ -62,8 +62,9 @@ int main(void) {
         double rx, ry;
         XCShape pill = xcMorphAt(tile, card, 0.34, 0);
         xcCorner(pill, &rx, &ry);
-        expectClose("open passes through a pill: round ends", rx, pill.w / 2.0, 1e-9);
-        expectInt("and that pill is taller than wide", pill.h > pill.w, 1);
+        expectClose("open passes through a capsule: round ends", rx, (pill.w < pill.h ? pill.w : pill.h) / 2.0, 1e-9);
+        XCShape bead = xcMorphAt(tile, card, 0.11, 0);
+        expectInt("and starts from a bead smaller than the tile", bead.w < tile.w * 0.6 && bead.h <= tile.h, 1);
         xcCorner(xcMorphAt(tile, card, 1.0, 0), &rx, &ry);
         expectClose("tail at open start", xcTail(0.0, 0), 1.0, 1e-9);
         expectClose("tail gone when open", xcTail(1.0, 0), 0.0, 1e-9);

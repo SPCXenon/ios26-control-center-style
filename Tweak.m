@@ -3634,7 +3634,7 @@ static void CheckMenuRows(UIView *content) {
 @implementation XCPageHold
 - (void)tick {
     UIView *panel = self.panel;
-    if (!panel || CACurrentMediaTime() > self.until) { [self.link invalidate]; self.link = nil; return; }
+    if (!panel || CACurrentMediaTime() > self.until || gBackdropLevel < 0.99) { [self.link invalidate]; self.link = nil; return; }
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     for (UIView *v in gPageShapes.keyEnumerator.allObjects) {
@@ -3701,7 +3701,7 @@ static void SnapshotPageAlphas(UIView *root, int depth, int *budget) {
 }
 
 static void RestorePageAlphas(UIView *panel) {
-    if (!gPageAlphas) return;
+    if (!gPageAlphas || gBackdropLevel < 0.99) return;   // Control Center is leaving: its fade is not undone
     for (UIView *s in gPageAlphas.keyEnumerator.allObjects) {
         if (!s.window) continue;
         CALayer *pl = s.layer.animationKeys.count ? s.layer.presentationLayer : nil;   // without one it equals the model
@@ -4065,7 +4065,7 @@ static void MorphStop(XCMenuCardView *card) {
             ghost.center = CGPointMake(s.x - self.canvas.origin.x, s.y - self.canvas.origin.y);
             ghost.layer.cornerRadius = MIN(rx * ghost.bounds.size.width / s.w, ry * ghost.bounds.size.height / s.h);
             ghost.layer.masksToBounds = YES;
-            ghost.alpha = self.closing ? self.ghostFrom * (1.0 - xcSmooth(u / 0.50))
+            ghost.alpha = self.closing ? self.ghostFrom * (1.0 - xcSmooth(u / 0.40))
                                        : xcSmooth((u - 0.10) / 0.25) * (1.0 - xcSmooth((u - 0.78) / 0.22));
             // never quite gone: its movement is what makes the glass above it draw the next shape
             ghost.alpha = MAX(0.02, ghost.alpha);
@@ -4079,7 +4079,7 @@ static void MorphStop(XCMenuCardView *card) {
     // the drop sits on the side of the tile away from the card, so the neck has somewhere to stretch
     double dx = tile.x - open.x, dy = tile.y - open.y, d = hypot(dx, dy);
     double dropX = tile.x + (d > 1.0 ? dx / d * tile.w * 0.22 : 0.0), dropY = tile.y + (d > 1.0 ? dy / d * tile.h * 0.22 : 0.0);
-    double tail = self.tied ? xcTail(u, self.closing) : 0.0, dropR = MIN(tile.w, tile.h) * 0.42 * sqrt(tail);
+    double tail = self.tied ? xcTail(u, self.closing) : 0.0, dropR = MIN(tile.w, tile.h) * 0.32 * sqrt(tail);
     double rx, ry;
     xcCorner(s, &rx, &ry);
     // the frost builds with the shape, so nothing changes shade when the renderer hands the card back
@@ -4087,7 +4087,7 @@ static void MorphStop(XCMenuCardView *card) {
     for (UIView *v in card.subviews)
         if ([v isKindOfClass:XCGlassView.class]) dark = ((XCGlassView *)v).glassDark;
     double thin = 0.01 + 0.05 * gGlass;
-    double frosted = self.closing ? 1.0 - xcSmooth(u / 0.45) : xcSmooth((u - 0.55) / 0.45);
+    double frosted = self.closing ? 1.0 - xcSmooth((u - 0.75) / 0.25) : xcSmooth((u - 0.08) / 0.35);
     // The renderer's picture is in the screen's own portrait space, also when Control Center is sideways.
     UIView *host = card.superview;
     id<UICoordinateSpace> screen = UIScreen.mainScreen.fixedCoordinateSpace;
@@ -4103,7 +4103,7 @@ static void MorphStop(XCMenuCardView *card) {
         (float)((turned ? s.h : s.w) / cw), (float)((turned ? s.w : s.h) / ch),
         (float)((turned ? ry : rx) / cw), (float)((turned ? rx : ry) / ch),
         (float)((drop.x - fc.origin.x) / fc.size.width), (float)((drop.y - fc.origin.y) / fc.size.height),
-        (float)(dropR / cw), (float)(MAX(1.0, dropR * 1.5) / cw),
+        (float)(dropR / cw), (float)(MAX(1.0, dropR * 2.5) / cw),
         (float)(thin + ((dark ? 0.55 : 0.62) - thin) * frosted), 1.0f };
     xcMorphWrite(&m);
     [CATransaction begin];
@@ -4127,8 +4127,8 @@ static void MorphStop(XCMenuCardView *card) {
     [CATransaction commit];
     // the real rows come in over the glass once the shape is nearly there
     if (self.rows) {
-        if (u < 1.0) LiquidRows(self.rows, self.closing ? 0.0 : xcSmooth((u - 0.45) / 0.45));
-        if (!self.closing) MenuBlur(self.rows.layer, 8.0 * (1.0 - xcSmooth((u - 0.45) / 0.50)));
+        if (u < 1.0) LiquidRows(self.rows, self.closing ? 0.0 : xcSmooth((u - 0.20) / 0.50));
+        if (!self.closing) MenuBlur(self.rows.layer, 8.0 * (1.0 - xcSmooth((u - 0.40) / 0.50)));
         else [self.rows.layer removeAnimationForKey:@"xc.menu.fade"];
     }
     HideDecor(card);   // the renderer lights the edge: a second rim would run round the whole canvas
@@ -4916,6 +4916,7 @@ static void MenuNoteTouch(UIWindow *w, UIEvent *e) {
     if (!gEnabled || !gStyleMenus || !gMenuContentClass) return;
     for (UITouch *t in e.allTouches) {
         if (t.phase != UITouchPhaseBegan) continue;
+        gPageHold.until = 0;   // a finger moves the pages again, wherever it lands
         // only touches that land inside Control Center are of interest, not the home screen or lock screen
         BOOL inCC = NO;
         int up = 0;
@@ -4924,7 +4925,6 @@ static void MenuNoteTouch(UIWindow *w, UIEvent *e) {
         if (!inCC) return;
         gMenuTouchAt = CACurrentMediaTime();
         gMenuTouchPoint = [t locationInView:nil];
-        gPageHold.until = 0;   // a finger moves the pages again
         int depth = 0;
         for (UIView *a = t.view; a && depth < 10; a = a.superview, depth++) {
             for (UIView *s in a.subviews) {

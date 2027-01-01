@@ -31,32 +31,38 @@ static inline XCShape xcKey(XCShape a, XCShape b, double p, double w, double h, 
     return s;
 }
 
-// The shape at progress u (0...1) on the way from `a` to `b`: a smooth curve through the keys, after the
-// slow-motion reference. Opening, the tile pinches into a drop, stretches into a tall pill that lags in
-// width, then fills out. Closing, the card holds while its list fades, narrows to a pill and drops back.
+// The shape at progress u (0...1) on the way from `a` to `b`: a smooth curve through keys measured on the
+// slow-motion reference. Opening, the tile shrinks to a bead that grows as a capsule, width a little ahead
+// of height, and only squares its corners at the end. Closing, the card shrinks as a rounded blob that hangs
+// below the tile while its list fades, and drops back in.
 static inline XCShape xcMorphAt(XCShape a, XCShape b, double u, int closing) {
-    enum { MAXK = 6, C = 6 };
+    enum { MAXK = 7, C = 6 };
     XCShape k[MAXK];
     double t[MAXK];
     int n = 0;
     b.q = 0.0;
     t[n] = 0.0; k[n++] = a;
+    // a key `p` of the way along, `fw` and `fh` of the way from a bead of size d to the card in width and
+    // height, with corners `round` of the short side (0.5 = a capsule)
+#define XC_KEY(at, p, card, fw, fh, round) do { \
+        double w_ = xcMix(d, (card).w, fw), h_ = xcMix(d, (card).h, fh); \
+        t[n] = at; k[n++] = xcKey(a, b, p, w_, h_, fmin(w_, h_) * (round)); } while (0)
     if (!closing) {
-        double d = fmin(a.w, a.h), w, h;   // the tile's short side
-        t[n] = 0.14; k[n++] = xcKey(a, b, 0.08, d * 1.20, d * 1.05, d);
-        w = xcMix(d, b.w, 0.24); h = xcMix(d, b.h, 0.62);
-        t[n] = 0.34; k[n++] = xcKey(a, b, 0.42, w, h, w);
-        w = xcMix(d, b.w, 0.68); h = xcMix(d, b.h, 0.93);
-        t[n] = 0.55; k[n++] = xcKey(a, b, 0.80, w, h, w * 0.40);
-        t[n] = 0.76; k[n++] = xcKey(a, b, 0.98, b.w * 0.985, b.h * 1.012, b.r * 1.45);
+        double d = fmin(a.w, a.h) * 0.85;
+        XC_KEY(0.11, 0.08, b, 0.00, 0.03, 0.50);
+        XC_KEY(0.29, 0.44, b, 0.40, 0.31, 0.50);
+        XC_KEY(0.46, 0.72, b, 0.66, 0.56, 0.50);
+        XC_KEY(0.64, 0.89, b, 0.84, 0.76, 0.44);
+        t[n] = 0.82; k[n++] = xcKey(a, b, 0.98, b.w * 0.96, b.h * 0.95, b.r * 1.45);
     } else {
-        double d = fmin(b.w, b.h), w, h;
-        t[n] = 0.22; k[n++] = xcKey(a, b, 0.05, a.w * 0.96, a.h * 0.985, a.r * 1.25);
-        w = xcMix(d, a.w, 0.40); h = xcMix(d, a.h, 0.66);
-        t[n] = 0.48; k[n++] = xcKey(a, b, 0.42, w, h, w);
-        t[n] = 0.72; k[n++] = xcKey(a, b, 0.84, d * 1.05, d * 1.22, d);
-        t[n] = 0.88; k[n++] = xcKey(a, b, 1.00, b.w * 0.82, d, d);
+        double d = fmin(b.w, b.h) * 0.85;
+        XC_KEY(0.19, 0.04, a, 0.86, 0.78, 0.36);
+        XC_KEY(0.38, 0.32, a, 0.56, 0.45, 0.38);
+        XC_KEY(0.58, 0.64, a, 0.30, 0.22, 0.42);
+        XC_KEY(0.77, 0.85, a, 0.06, 0.08, 0.48);
+        XC_KEY(0.89, 0.97, a, 0.00, 0.02, 0.50);
     }
+#undef XC_KEY
     t[n] = 1.0; k[n++] = b;
     u = fmax(0.0, fmin(1.0, u));
     int i = 0;
@@ -83,8 +89,8 @@ static inline XCShape xcMorphAt(XCShape a, XCShape b, double u, int closing) {
 // How much of the liquid tie to the tile there is at progress u: it holds while the drop pulls away and
 // snaps before the card has formed; on the way back it forms late and the tile swallows the drop.
 static inline double xcTail(double u, int closing) {
-    if (!closing) return 1.0 - xcSmooth((u - 0.22) / 0.34);
-    return xcSmooth((u - 0.42) / 0.22) * (1.0 - xcSmooth((u - 0.90) / 0.10));
+    if (!closing) return 1.0 - xcSmooth((u - 0.36) / 0.30);
+    return xcSmooth((u - 0.48) / 0.20) * (1.0 - xcSmooth((u - 0.90) / 0.10));
 }
 
 // The neck between the drop on the tile (centre ax,ay radius ar) and the round end of the blob (bx,by,br):
